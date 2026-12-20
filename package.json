@@ -12,6 +12,7 @@
     "typecheck": "npm --prefix frontend run typecheck",
     "test": "php backend/vendor/bin/phpunit -c backend/phpunit.xml",
     "test:e2e": "npm --prefix frontend run test:e2e",
+    "test:all": "npm test && npm run test:e2e",
     "db:setup": "php backend/scripts/db-setup.php"
   },
   "devDependencies": {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import Layout from '../components/Layout.tsx'
 import OrderForm from '../components/OrderForm.tsx'
 import SneakerArt from '../components/SneakerArt.tsx'
@@ -34,15 +34,30 @@ export default function ProductPage() {
   // Demo tools appear only when the stats endpoint works (DEMO_MODE=true).
   // One request; when it is a 404, nothing else demo-related runs.
   const [demoStats, setDemoStats] = useState<DemoStats | null>(null)
+
+  // Demo mode only: keep the "pairs left" badge in step with the panel's live stock.
+  const applyDemoStock = useCallback((stats: DemoStats) => {
+    const stock = stats.stock
+    if (stock === null) return
+    setState((current) =>
+      current.status === 'ready' && current.product.stock !== stock
+        ? { status: 'ready', product: { ...current.product, stock } }
+        : current,
+    )
+  }, [])
+
   useEffect(() => {
     const controller = new AbortController()
     getDemoStats(controller.signal)
-      .then(setDemoStats)
+      .then((stats) => {
+        setDemoStats(stats)
+        applyDemoStock(stats)
+      })
       .catch(() => {
         // 404 (demo mode off) or unavailable: no demo tools.
       })
     return () => controller.abort()
-  }, [])
+  }, [applyDemoStock])
 
   // Reload quietly: keep showing the product (and the form) while it loads.
   const reload = () => setReloads((n) => n + 1)
@@ -117,7 +132,7 @@ export default function ProductPage() {
 
       {demoStats && (
         <Suspense fallback={null}>
-          <DemoPanel initial={demoStats} />
+          <DemoPanel initial={demoStats} onStats={applyDemoStock} />
         </Suspense>
       )}
     </Layout>

@@ -16,7 +16,13 @@ const droppedKeys = new Set<string>()
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-export default function DemoPanel({ initial }: { initial: DemoStats }) {
+type Props = {
+  initial: DemoStats
+  /** Called with every update, so the page's "pairs left" badge matches. */
+  onStats: (stats: DemoStats) => void
+}
+
+export default function DemoPanel({ initial, onStats }: Props) {
   const id = useId()
   const [stats, setStats] = useState(initial)
   const [slow, setSlow] = useState(settings.slow)
@@ -27,7 +33,9 @@ export default function DemoPanel({ initial }: { initial: DemoStats }) {
     const refresh = () => {
       getDemoStats()
         .then((next) => {
-          if (active) setStats(next)
+          if (!active) return
+          setStats(next)
+          onStats(next)
         })
         .catch(() => {
           // Keep the last numbers; the next refresh tries again.
@@ -49,7 +57,7 @@ export default function DemoPanel({ initial }: { initial: DemoStats }) {
       clearInterval(timer)
       setReplyInterceptor(null)
     }
-  }, [slow, drop])
+  }, [slow, drop, onStats])
 
   return (
     <aside
