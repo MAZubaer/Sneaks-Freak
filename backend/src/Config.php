@@ -6,7 +6,7 @@ namespace SneaksFreak;
 
 /**
  * Reads settings from real environment variables first, then from
- * .env.local in the project root (development only).
+ * .env in the project root (development only).
  */
 final class Config
 {
@@ -39,7 +39,7 @@ final class Config
         }
 
         self::$fileValues = [];
-        $path = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . '.env.local';
+        $path = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . '.env';
         if (!is_file($path) || !is_readable($path)) {
             return self::$fileValues;
         }

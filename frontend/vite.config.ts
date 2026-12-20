@@ -4,6 +4,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Never load .env files: secrets are for PHP only and must not reach React.
+  envDir: false,
   server: {
     port: 5173,
     strictPort: true,
