@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import Layout from '../components/Layout.tsx'
 import OrderForm from '../components/OrderForm.tsx'
 import SneakerArt from '../components/SneakerArt.tsx'
-import { getProduct, HttpError, type Product } from '../lib/api.ts'
+import { getDemoStats, getProduct, HttpError, type DemoStats, type Product } from '../lib/api.ts'
 import { formatTaka } from '../lib/format.ts'
 
 const PRODUCT_ID = 1
+
+// Loaded only when demo mode is on, so its code never runs otherwise.
+const DemoPanel = lazy(() => import('../components/DemoPanel.tsx'))
 
 type LoadState =
   | { status: 'loading' }
@@ -27,6 +30,19 @@ export default function ProductPage() {
       })
     return () => controller.abort()
   }, [reloads])
+
+  // Demo tools appear only when the stats endpoint works (DEMO_MODE=true).
+  // One request; when it is a 404, nothing else demo-related runs.
+  const [demoStats, setDemoStats] = useState<DemoStats | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    getDemoStats(controller.signal)
+      .then(setDemoStats)
+      .catch(() => {
+        // 404 (demo mode off) or unavailable: no demo tools.
+      })
+    return () => controller.abort()
+  }, [])
 
   // Reload quietly: keep showing the product (and the form) while it loads.
   const reload = () => setReloads((n) => n + 1)
@@ -98,6 +114,12 @@ export default function ProductPage() {
           )}
         </section>
       </div>
+
+      {demoStats && (
+        <Suspense fallback={null}>
+          <DemoPanel initial={demoStats} />
+        </Suspense>
+      )}
     </Layout>
   )
 }

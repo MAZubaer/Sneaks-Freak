@@ -20,11 +20,14 @@ use Throwable;
  * PHP's built-in server handles one request at a time, so the class starts
  * 20 servers on different ports and sends one request to each at the same
  * moment with curl_multi. The servers are stopped after the class, even when
- * a test fails, and on shutdown as a last resort.
+ * a test fails, and on shutdown as a last resort. One extra server runs with
+ * DEMO_MODE=true for the demo stats test; all others have DEMO_MODE=false.
  */
 final class OrdersTest extends TestCase
 {
     private const SERVER_COUNT = 20;
+    /** One extra server, after the 20, with DEMO_MODE=true. */
+    private const DEMO_SERVER = self::SERVER_COUNT;
     private const REQUEST_TIMEOUT_SECONDS = 60;
     private const STARTUP_TIMEOUT_SECONDS = 30;
     private const PRODUCT_ID = 1;
@@ -334,8 +337,13 @@ final class OrdersTest extends TestCase
             '/api/orders/' . $orderId,
             '/api/demo/stats',
         ];
-        foreach ($paths as $path) {
-            $response = self::get($path);
+        $requests = array_map(static fn (string $path): array => [$path, 0], $paths);
+        $requests[] = ['/api/demo/stats', self::DEMO_SERVER];
+        foreach ($requests as [$path, $server]) {
+            $response = self::get($path, $server);
+            if ($server === self::DEMO_SERVER) {
+                self::assertSame(200, $response['status'], 'demo stats with DEMO_MODE=true');
+            }
             $raw = strtolower($response['raw']);
             self::assertStringNotContainsString(strtolower($name), $raw, $path);
             self::assertStringNotContainsString('zebulon', $raw, $path);
@@ -352,6 +360,24 @@ final class OrdersTest extends TestCase
 
         self::assertSame(404, $response['status']);
         self::assertSame('NOT_FOUND', $response['body']['error']['code']);
+    }
+
+    public function testDemoStatsReturnsCountsWhenDemoModeIsOn(): void
+    {
+        $before = self::get('/api/demo/stats', self::DEMO_SERVER);
+        self::assertSame(200, $before['status']);
+        self::assertSame(['orderCount' => 0, 'stock' => self::START_STOCK], $before['body']);
+
+        self::assertSame(201, self::post(self::uuid(), self::orderBody(quantity: 1, phone: '01711111111'))['status']);
+        self::assertSame(201, self::post(self::uuid(), self::orderBody(quantity: 2, phone: '01822222222'))['status']);
+
+        $after = self::get('/api/demo/stats', self::DEMO_SERVER);
+
+        self::assertSame(200, $after['status']);
+        // Exactly these two fields: no names or phone numbers.
+        self::assertSame(['orderCount' => 2, 'stock' => self::START_STOCK - 3], $after['body']);
+        self::assertSame(self::orderCount(), $after['body']['orderCount']);
+        self::assertSame(self::stock(), $after['body']['stock']);
     }
 
     // ---------------------------------------------------------------
@@ -403,9 +429,9 @@ final class OrdersTest extends TestCase
     // ---------------------------------------------------------------
 
     /** @return array{status: int, body: array<string, mixed>|null, raw: string} */
-    private static function get(string $path): array
+    private static function get(string $path, int $server = 0): array
     {
-        $ch = self::handle('GET', $path, 0);
+        $ch = self::handle('GET', $path, $server);
         $raw = curl_exec($ch);
         if (!is_string($raw)) {
             throw new RuntimeException('GET ' . $path . ' failed: ' . curl_error($ch));
@@ -592,13 +618,14 @@ final class OrdersTest extends TestCase
 
         // Each server gets the test database as DATABASE_URL. Real
         // environment variables take priority over .env, so the servers
-        // never use the main database. DEMO_MODE is forced off.
+        // never use the main database. DEMO_MODE is forced off, except on
+        // the one extra demo server.
         $env = getenv();
         $env['DATABASE_URL'] = self::testUrl();
-        $env['DEMO_MODE'] = 'false';
 
         try {
-            foreach (self::freePorts(self::SERVER_COUNT) as $port) {
+            foreach (self::freePorts(self::SERVER_COUNT + 1) as $index => $port) {
+                $env['DEMO_MODE'] = $index === self::DEMO_SERVER ? 'true' : 'false';
                 $log = tempnam(sys_get_temp_dir(), 'sneaks-test-server-');
                 if ($log === false) {
                     throw new RuntimeException('Could not create a log file for a test server.');

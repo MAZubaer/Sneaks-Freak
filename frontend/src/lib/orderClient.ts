@@ -124,6 +124,23 @@ function parseAttempt(raw: string): Attempt | null {
 }
 
 // ---------------------------------------------------------------------------
+// Demo tools hook (DEMO_MODE=true only)
+// ---------------------------------------------------------------------------
+
+/**
+ * Called with each order reply's key before the reply is used. The demo
+ * tools panel sets it (to delay or drop replies in the browser); it is null
+ * otherwise, so no demo code runs when DEMO_MODE is off.
+ */
+export type ReplyInterceptor = (key: string) => Promise<'deliver' | 'drop'>
+
+let replyInterceptor: ReplyInterceptor | null = null
+
+export function setReplyInterceptor(interceptor: ReplyInterceptor | null): void {
+  replyInterceptor = interceptor
+}
+
+// ---------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------
 
@@ -139,6 +156,9 @@ export async function sendOnce(attempt: Attempt): Promise<OrderResult> {
     body: JSON.stringify(attempt.body),
   })
   if (reply === null) return { kind: 'failed' }
+  if (replyInterceptor && (await replyInterceptor(attempt.key)) === 'drop') {
+    return { kind: 'failed' } // as if the connection failed after the server saved
+  }
 
   const { status, data } = reply
   const error = readApiError(data)

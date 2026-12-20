@@ -15,6 +15,12 @@ export type OrderSummary = {
   createdAt: string
 }
 
+/** Only available when DEMO_MODE=true; 404 otherwise. */
+export type DemoStats = {
+  orderCount: number
+  stock: number | null
+}
+
 export type ApiError = {
   code: string
   message: string
@@ -72,4 +78,8 @@ export function getProduct(id: number, signal?: AbortSignal): Promise<Product> {
 
 export function getOrder(id: string, signal?: AbortSignal): Promise<OrderSummary> {
   return getJson<OrderSummary>(`/api/orders/${encodeURIComponent(id)}`, signal)
+}
+
+export function getDemoStats(signal?: AbortSignal): Promise<DemoStats> {
+  return getJson<DemoStats>('/api/demo/stats', signal)
 }
