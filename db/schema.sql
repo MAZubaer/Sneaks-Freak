@@ -19,3 +19,12 @@ CREATE TABLE IF NOT EXISTS orders (
 
 CREATE INDEX IF NOT EXISTS orders_recent_idx
   ON orders (phone, product_id, created_at);
+
+-- One row per new order, for the rate limit (PLAN.md section 6, step 7).
+CREATE TABLE IF NOT EXISTS order_rate_limits (
+  ip         TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS order_rate_limits_ip_idx
+  ON order_rate_limits (ip, created_at);

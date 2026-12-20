@@ -19,6 +19,8 @@ if ($port < 1024 || $port > 65535 || !in_array($demo, ['demo-on', 'demo-off'], t
 $env = getenv();
 $env['DATABASE_URL'] = sneaks_test_database_url();
 $env['DEMO_MODE'] = $demo === 'demo-on' ? 'true' : 'false';
+// Browser tests use the connection's address (127.0.0.1) for the rate limit.
+$env['TRUST_PROXY'] = 'false';
 
 $public = realpath(__DIR__ . '/../../public');
 if ($public === false) {

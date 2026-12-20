@@ -20,19 +20,28 @@ use Throwable;
  * PHP's built-in server handles one request at a time, so the class starts
  * 20 servers on different ports and sends one request to each at the same
  * moment with curl_multi. The servers are stopped after the class, even when
- * a test fails, and on shutdown as a last resort. One extra server runs with
- * DEMO_MODE=true for the demo stats test; all others have DEMO_MODE=false.
+ * a test fails, and on shutdown as a last resort.
+ *
+ * The 20 servers have DEMO_MODE=false and TRUST_PROXY=true, so a parallel test
+ * can give each customer their own IP address with X-Forwarded-For; requests
+ * without that header use the connection's address (127.0.0.1), as with
+ * TRUST_PROXY=false. One extra server has DEMO_MODE=true (demo stats) and one
+ * has TRUST_PROXY=false (X-Forwarded-For must be ignored).
  */
 final class OrdersTest extends TestCase
 {
     private const SERVER_COUNT = 20;
     /** One extra server, after the 20, with DEMO_MODE=true. */
     private const DEMO_SERVER = self::SERVER_COUNT;
+    /** And one with TRUST_PROXY=false. */
+    private const NO_PROXY_SERVER = self::SERVER_COUNT + 1;
     private const REQUEST_TIMEOUT_SECONDS = 60;
     private const STARTUP_TIMEOUT_SECONDS = 30;
     private const PRODUCT_ID = 1;
     private const PRICE = 1850;
     private const START_STOCK = 50;
+    private const RATE_LIMIT = 5;
+    private const LOCALHOST = '127.0.0.1';
 
     /** @var list<array{process: resource, port: int, log: string}> */
     private static array $servers = [];
@@ -141,6 +150,47 @@ final class OrdersTest extends TestCase
         self::assertSame(0, self::stock());
     }
 
+    #[DataProvider('fiveRuns')]
+    public function testTwentyCustomersFiveItemsLeftGiveFiveOrders(int $run): void
+    {
+        self::resetDatabase(5);
+        // Different customers: their own key, phone and IP address, so neither
+        // POSSIBLE_DUPLICATE nor the rate limit applies; only the stock decides.
+        $requests = [];
+        for ($i = 0; $i < self::SERVER_COUNT; $i++) {
+            $requests[] = [
+                'key' => self::uuid(),
+                'body' => self::orderBody(name: 'Customer ' . ($i + 1), phone: self::phone($i)),
+                'headers' => ['X-Forwarded-For: 203.0.113.' . ($i + 1)],
+            ];
+        }
+
+        $responses = self::parallelPost($requests);
+
+        self::assertSame(['201' => 5, '409 OUT_OF_STOCK' => 15], self::outcomes($responses), "run $run");
+        self::assertSame(5, self::orderCount());
+        self::assertSame(0, self::stock());
+
+        $winners = [];
+        $losers = [];
+        $winnerIps = [];
+        foreach ($responses as $i => $response) {
+            if ($response['status'] === 201) {
+                $winners[] = $requests[$i]['key'];
+                $winnerIps['203.0.113.' . ($i + 1)] = 1;
+            } else {
+                $losers[] = $requests[$i]['key'];
+            }
+        }
+        self::assertEqualsCanonicalizing($winners, self::orderKeys());
+        self::assertSame([], array_values(array_intersect($losers, self::orderKeys())), 'No order rows for the losers.');
+        foreach ($losers as $key) {
+            self::assertSame(404, self::get('/api/orders/by-key/' . $key)['status']);
+        }
+        // OUT_OF_STOCK rolls back the whole transaction, rate limit row included.
+        self::assertEquals($winnerIps, self::rateLimitRows());
+    }
+
     public function testOutOfStockThenRestockedSameKeySucceeds(): void
     {
         self::resetDatabase(0);
@@ -226,6 +276,10 @@ final class OrdersTest extends TestCase
             'phone not a mobile number' => [$key, ['phone' => '01212345678'] + $valid, 'VALIDATION_FAILED', 'phone'],
             'phone with letters' => [$key, ['phone' => '0171234567a'] + $valid, 'VALIDATION_FAILED', 'phone'],
             'confirmDuplicate not true or false' => [$key, ['confirmDuplicate' => 'yes'] + $valid, 'VALIDATION_FAILED', 'confirmDuplicate'],
+            'total missing' => [$key, $without('total'), 'VALIDATION_FAILED', 'total'],
+            'total as text' => [$key, ['total' => '1850'] + $valid, 'VALIDATION_FAILED', 'total'],
+            'total negative' => [$key, ['total' => -1850] + $valid, 'VALIDATION_FAILED', 'total'],
+            'total with decimals' => [$key, ['total' => 1850.5] + $valid, 'VALIDATION_FAILED', 'total'],
         ];
     }
 
@@ -266,6 +320,204 @@ final class OrdersTest extends TestCase
         self::assertSame($first['body']['orderId'], $third['body']['orderId']);
         self::assertSame(1, self::orderCount());
         self::assertSame('+8801712345678', self::onlyOrder()['phone']);
+    }
+
+    // ---------------------------------------------------------------
+    // Rate limit: at most 5 new orders per IP address per 10 minutes
+    // ---------------------------------------------------------------
+
+    #[DataProvider('fiveRuns')]
+    public function testTwentyParallelRequestsFromOneIpCreateAtMostFiveOrders(int $run): void
+    {
+        // Different keys and phones: no other rule stops them, only the limit.
+        $requests = [];
+        for ($i = 0; $i < self::SERVER_COUNT; $i++) {
+            $requests[] = ['key' => self::uuid(), 'body' => self::orderBody(phone: self::phone($i))];
+        }
+
+        $responses = self::parallelPost($requests);
+
+        self::assertSame(['201' => 5, '429 RATE_LIMITED' => 15], self::outcomes($responses), "run $run");
+        self::assertSame(self::RATE_LIMIT, self::orderCount());
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT, self::stock(), 'Stock reduced 5 times.');
+        self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
+
+        $created = [];
+        foreach ($responses as $i => $response) {
+            if ($response['status'] === 201) {
+                $created[] = $requests[$i]['key'];
+            } else {
+                self::assertIsString($response['body']['error']['message']);
+                self::assertArrayNotHasKey('orderId', $response['body']['error']);
+            }
+        }
+        self::assertEqualsCanonicalizing($created, self::orderKeys(), 'Refused keys have no order.');
+    }
+
+    public function testRepeatsOfExistingKeysNeverCountTowardsTheLimit(): void
+    {
+        [$firstKey, $firstId] = self::placeOrders(4)[0];
+
+        // 20 parallel requests with one new key: one order, counted once.
+        $key = self::uuid();
+        $responses = self::parallelPost(array_fill(0, self::SERVER_COUNT, ['key' => $key, 'body' => self::orderBody(phone: self::phone(4))]));
+        self::assertSame(['200' => 19, '201' => 1], self::outcomes($responses));
+        self::assertSame(self::RATE_LIMIT, self::orderCount());
+        self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
+
+        // At the limit, 20 parallel repeats of an existing key all get the original order.
+        $responses = self::parallelPost(array_fill(0, self::SERVER_COUNT, ['key' => $firstKey, 'body' => self::orderBody(phone: self::phone(0))]));
+        self::assertSame(['200' => 20], self::outcomes($responses));
+        foreach ($responses as $response) {
+            self::assertSame($firstId, $response['body']['orderId']);
+        }
+
+        // A new key is refused.
+        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(5)));
+        self::assertSame(429, $refused['status']);
+        self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
+
+        self::assertSame(self::RATE_LIMIT, self::orderCount());
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT, self::stock());
+        self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
+    }
+
+    public function testRateLimitWindowIsTenMinutes(): void
+    {
+        self::placeOrders(self::RATE_LIMIT);
+        $key = self::uuid();
+        $body = self::orderBody(phone: self::phone(self::RATE_LIMIT));
+
+        $refused = self::post($key, $body);
+        self::assertSame(429, $refused['status']);
+        self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
+        self::assertSame(404, self::get('/api/orders/by-key/' . $key)['status'], 'A refused request saves nothing.');
+
+        // Still inside the window.
+        self::sql("UPDATE order_rate_limits SET created_at = now() - interval '9 minutes 50 seconds'");
+        self::assertSame(429, self::post($key, $body)['status']);
+
+        // Outside the window: the old rows no longer count and are deleted.
+        self::sql("UPDATE order_rate_limits SET created_at = now() - interval '10 minutes 1 second'");
+        $allowed = self::post($key, $body);
+
+        self::assertSame(201, $allowed['status']);
+        self::assertSame(self::RATE_LIMIT + 1, self::orderCount());
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT - 1, self::stock());
+        self::assertEquals([self::LOCALHOST => 1], self::rateLimitRows());
+    }
+
+    public function testXForwardedForIsIgnoredWithoutTrustProxy(): void
+    {
+        for ($i = 0; $i < self::RATE_LIMIT; $i++) {
+            $created = self::post(self::uuid(), self::orderBody(phone: self::phone($i)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.' . (10 + $i)]);
+            self::assertSame(201, $created['status']);
+        }
+
+        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(9)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.99']);
+
+        self::assertSame(429, $refused['status']);
+        self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
+        self::assertSame(self::RATE_LIMIT, self::orderCount());
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT, self::stock());
+        self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
+    }
+
+    public function testTrustProxyLimitsTheAddressTheProxyAdds(): void
+    {
+        $post = static fn (int $phone, ?string $forwardedFor): array => self::post(
+            self::uuid(),
+            self::orderBody(phone: self::phone($phone)),
+            0, // TRUST_PROXY=true
+            $forwardedFor === null ? [] : ['X-Forwarded-For: ' . $forwardedFor],
+        );
+
+        // A customer can put anything before the proxy's entry; only the last counts.
+        for ($i = 0; $i < self::RATE_LIMIT; $i++) {
+            self::assertSame(201, $post($i, '198.51.100.' . $i . ', 203.0.113.7')['status']);
+        }
+        $refused = $post(5, '203.0.113.7');
+        self::assertSame(429, $refused['status']);
+        self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
+
+        // Another address has its own limit.
+        self::assertSame(201, $post(6, '203.0.113.8')['status']);
+        // IPv6 written in long form is stored in one short form.
+        self::assertSame(201, $post(7, '2001:DB8:0:0:0:0:0:1')['status']);
+        // No header, or no valid address in it: the connection's address.
+        self::assertSame(201, $post(8, null)['status']);
+        self::assertSame(201, $post(9, 'not-an-ip')['status']);
+
+        self::assertSame(9, self::orderCount());
+        self::assertSame(self::START_STOCK - 9, self::stock());
+        self::assertEquals(
+            ['203.0.113.7' => 5, '203.0.113.8' => 1, '2001:db8::1' => 1, self::LOCALHOST => 2],
+            self::rateLimitRows(),
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // Price check: the browser's total must match the database price
+    // ---------------------------------------------------------------
+
+    public function testPriceChangedIsRejectedThenTheNewTotalSucceedsWithTheSameKey(): void
+    {
+        self::setPrice(1900);
+        $key = self::uuid();
+        $body = self::orderBody(quantity: 2); // 2 x 1850, as the browser showed
+
+        $refused = self::post($key, $body);
+
+        self::assertSame(409, $refused['status']);
+        self::assertSame('PRICE_CHANGED', $refused['body']['error']['code']);
+        self::assertIsString($refused['body']['error']['message']);
+        self::assertSame(0, self::orderCount());
+        self::assertSame(self::START_STOCK, self::stock());
+        self::assertEquals([], self::rateLimitRows(), 'A refused order does not count.');
+        self::assertSame(404, self::get('/api/orders/by-key/' . $key)['status']);
+
+        $allowed = self::post($key, ['total' => 3800] + $body);
+
+        self::assertSame(201, $allowed['status']);
+        self::assertSame(1, self::orderCount());
+        $order = self::onlyOrder();
+        self::assertSame($allowed['body']['orderId'], $order['id']);
+        self::assertSame(2, $order['quantity']);
+        self::assertSame(3800, $order['total']);
+        self::assertSame(self::START_STOCK - 2, self::stock());
+    }
+
+    public function testTotalThatDoesNotMatchThePriceIsRejected(): void
+    {
+        // The browser's total is only compared, never used as the price.
+        foreach ([0, 1, 2 * self::PRICE - 1, 2 * self::PRICE + 1, self::PRICE] as $total) {
+            $response = self::post(self::uuid(), self::orderBody(quantity: 2, total: $total));
+            self::assertSame(409, $response['status'], "total $total");
+            self::assertSame('PRICE_CHANGED', $response['body']['error']['code'], "total $total");
+        }
+
+        self::assertSame(0, self::orderCount());
+        self::assertSame(self::START_STOCK, self::stock());
+    }
+
+    public function testRepeatOfAnExistingKeyReturnsTheOriginalOrderAfterAPriceChange(): void
+    {
+        $key = self::uuid();
+        $body = self::orderBody();
+        $created = self::post($key, $body);
+        self::assertSame(201, $created['status']);
+
+        self::setPrice(1900);
+        $repeat = self::post($key, $body);
+        $repeatWithNewTotal = self::post($key, ['total' => 1900] + $body);
+
+        self::assertSame(200, $repeat['status']);
+        self::assertSame($created['body']['orderId'], $repeat['body']['orderId']);
+        self::assertSame(200, $repeatWithNewTotal['status'], 'total is not part of the request hash');
+        self::assertSame($created['body']['orderId'], $repeatWithNewTotal['body']['orderId']);
+        self::assertSame(1, self::orderCount());
+        self::assertSame(self::PRICE, self::onlyOrder()['total']);
+        self::assertSame(self::START_STOCK - 1, self::stock());
     }
 
     // ---------------------------------------------------------------
@@ -390,8 +642,39 @@ final class OrdersTest extends TestCase
         int $quantity = 1,
         string $name = 'Test Customer',
         string $phone = '01712345678',
+        ?int $total = null,
     ): array {
-        return ['productId' => $productId, 'quantity' => $quantity, 'name' => $name, 'phone' => $phone];
+        return [
+            'productId' => $productId,
+            'quantity' => $quantity,
+            'name' => $name,
+            'phone' => $phone,
+            'total' => $total ?? self::PRICE * $quantity, // what the browser showed
+        ];
+    }
+
+    /** A different valid mobile number for each $i. */
+    private static function phone(int $i): string
+    {
+        return sprintf('0181%07d', $i);
+    }
+
+    /**
+     * Places $count orders one after another, each with its own phone.
+     *
+     * @return list<array{0: string, 1: string}> key and order id of each
+     */
+    private static function placeOrders(int $count): array
+    {
+        $orders = [];
+        for ($i = 0; $i < $count; $i++) {
+            $key = self::uuid();
+            $created = self::post($key, self::orderBody(phone: self::phone($i)));
+            self::assertSame(201, $created['status']);
+            $orders[] = [$key, (string) $created['body']['orderId']];
+        }
+
+        return $orders;
     }
 
     private static function uuid(): string
@@ -442,11 +725,12 @@ final class OrdersTest extends TestCase
 
     /**
      * @param array<string, mixed>|string $body
+     * @param list<string> $headers extra request headers
      * @return array{status: int, body: array<string, mixed>|null, raw: string}
      */
-    private static function post(?string $key, array|string $body): array
+    private static function post(?string $key, array|string $body, int $server = 0, array $headers = []): array
     {
-        $ch = self::handle('POST', '/api/orders', 0, $key, $body);
+        $ch = self::handle('POST', '/api/orders', $server, $key, $body, $headers);
         $raw = curl_exec($ch);
         if (!is_string($raw)) {
             throw new RuntimeException('POST /api/orders failed: ' . curl_error($ch));
@@ -458,7 +742,7 @@ final class OrdersTest extends TestCase
     /**
      * Sends request i to server i, all at the same moment.
      *
-     * @param list<array{key: string, body: array<string, mixed>}> $requests
+     * @param list<array{key: string, body: array<string, mixed>, headers?: list<string>}> $requests
      * @return list<array{status: int, body: array<string, mixed>|null, raw: string}>
      */
     private static function parallelPost(array $requests): array
@@ -468,7 +752,7 @@ final class OrdersTest extends TestCase
         $multi = curl_multi_init();
         $handles = [];
         foreach ($requests as $i => $request) {
-            $handles[$i] = self::handle('POST', '/api/orders', $i, $request['key'], $request['body']);
+            $handles[$i] = self::handle('POST', '/api/orders', $i, $request['key'], $request['body'], $request['headers'] ?? []);
             curl_multi_add_handle($multi, $handles[$i]);
         }
 
@@ -499,11 +783,14 @@ final class OrdersTest extends TestCase
         return $responses;
     }
 
-    /** @param array<string, mixed>|string|null $body */
-    private static function handle(string $method, string $path, int $server, ?string $key = null, array|string|null $body = null): CurlHandle
+    /**
+     * @param array<string, mixed>|string|null $body
+     * @param list<string> $extraHeaders
+     */
+    private static function handle(string $method, string $path, int $server, ?string $key = null, array|string|null $body = null, array $extraHeaders = []): CurlHandle
     {
         $ch = curl_init('http://127.0.0.1:' . self::$servers[$server]['port'] . $path);
-        $headers = ['Accept: application/json'];
+        $headers = ['Accept: application/json', ...$extraHeaders];
         if ($key !== null) {
             $headers[] = 'Idempotency-Key: ' . $key;
         }
@@ -567,6 +854,7 @@ final class OrdersTest extends TestCase
     private static function resetDatabase(int $stock): void
     {
         self::sql('DELETE FROM orders');
+        self::sql('DELETE FROM order_rate_limits');
         self::sql('DELETE FROM products WHERE id <> :id', ['id' => self::PRODUCT_ID]);
         self::sql(
             "INSERT INTO products (id, name, price, stock) VALUES (:id, 'Cholo Sneakers', :price, :stock)
@@ -578,6 +866,28 @@ final class OrdersTest extends TestCase
     private static function setStock(int $stock): void
     {
         self::sql('UPDATE products SET stock = :stock WHERE id = :id', ['stock' => $stock, 'id' => self::PRODUCT_ID]);
+    }
+
+    private static function setPrice(int $price): void
+    {
+        self::sql('UPDATE products SET price = :price WHERE id = :id', ['price' => $price, 'id' => self::PRODUCT_ID]);
+    }
+
+    /** @return array<string, int> rate limit rows per IP address */
+    private static function rateLimitRows(): array
+    {
+        $counts = [];
+        foreach (self::sql('SELECT ip, count(*) AS n FROM order_rate_limits GROUP BY ip') as $row) {
+            $counts[(string) $row['ip']] = (int) $row['n'];
+        }
+
+        return $counts;
+    }
+
+    /** @return list<string> */
+    private static function orderKeys(): array
+    {
+        return array_map(static fn (array $row): string => (string) $row['idempotency_key'], self::sql('SELECT idempotency_key FROM orders'));
     }
 
     private static function orderCount(): int
@@ -618,14 +928,15 @@ final class OrdersTest extends TestCase
 
         // Each server gets the test database as DATABASE_URL. Real
         // environment variables take priority over .env, so the servers
-        // never use the main database. DEMO_MODE is forced off, except on
-        // the one extra demo server.
+        // never use the main database. DEMO_MODE is forced off except on the
+        // demo server; TRUST_PROXY is forced on except on the no-proxy server.
         $env = getenv();
         $env['DATABASE_URL'] = self::testUrl();
 
         try {
-            foreach (self::freePorts(self::SERVER_COUNT + 1) as $index => $port) {
+            foreach (self::freePorts(self::SERVER_COUNT + 2) as $index => $port) {
                 $env['DEMO_MODE'] = $index === self::DEMO_SERVER ? 'true' : 'false';
+                $env['TRUST_PROXY'] = $index === self::NO_PROXY_SERVER ? 'false' : 'true';
                 $log = tempnam(sys_get_temp_dir(), 'sneaks-test-server-');
                 if ($log === false) {
                     throw new RuntimeException('Could not create a log file for a test server.');

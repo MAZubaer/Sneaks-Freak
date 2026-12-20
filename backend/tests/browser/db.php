@@ -6,9 +6,13 @@ declare(strict_types=1);
 // There is deliberately no reset endpoint in the API.
 //
 // Usage: php db.php schema           apply db/schema.sql
-//        php db.php reset [stock]    delete all orders, product 1 with this stock (default 50)
+//        php db.php reset [stock]    delete all orders and rate limit rows; product 1
+//                                    at price 1850 with this stock (default 50)
 //        php db.php stock <n>        set the stock of product 1
+//        php db.php price <n>        set the price of product 1
 //        php db.php state            {"orders": n, "stock": n, "orderIds": [...]}
+//        php db.php details          {"orders": [{"id", "quantity", "total"}], "price": n,
+//                                     "rateLimitRows": {"<ip>": n}}
 
 require __DIR__ . '/../test-database.php';
 
@@ -30,6 +34,7 @@ try {
             $stock = (int) ($argv[2] ?? 50);
             $db->beginTransaction();
             $db->exec('DELETE FROM orders');
+            $db->exec('DELETE FROM order_rate_limits');
             $db->exec('DELETE FROM products WHERE id <> 1');
             $db->prepare(
                 "INSERT INTO products (id, name, price, stock) VALUES (1, 'Cholo Sneakers', 1850, :stock)
@@ -40,10 +45,29 @@ try {
         case 'stock':
             $db->prepare('UPDATE products SET stock = :stock WHERE id = 1')->execute(['stock' => (int) ($argv[2] ?? 0)]);
             break;
+        case 'price':
+            $db->prepare('UPDATE products SET price = :price WHERE id = 1')->execute(['price' => (int) ($argv[2] ?? 0)]);
+            break;
         case 'state':
             break;
+        case 'details':
+            $orders = $db->query('SELECT id, quantity, total FROM orders ORDER BY created_at, id')->fetchAll();
+            $rows = $db->query('SELECT ip, count(*) AS n FROM order_rate_limits GROUP BY ip ORDER BY ip')->fetchAll();
+            echo json_encode([
+                'orders' => array_map(static fn (array $o): array => [
+                    'id' => (string) $o['id'],
+                    'quantity' => (int) $o['quantity'],
+                    'total' => (int) $o['total'],
+                ], $orders),
+                'price' => (int) $db->query('SELECT price FROM products WHERE id = 1')->fetchColumn(),
+                'rateLimitRows' => (object) array_combine(
+                    array_map(static fn (array $r): string => (string) $r['ip'], $rows),
+                    array_map(static fn (array $r): int => (int) $r['n'], $rows),
+                ),
+            ]), PHP_EOL;
+            exit(0);
         default:
-            sneaks_tests_stop('Usage: php db.php schema | reset [stock] | stock <n> | state');
+            sneaks_tests_stop('Usage: php db.php schema | reset [stock] | stock <n> | price <n> | state | details');
     }
 
     $state = $db->query(

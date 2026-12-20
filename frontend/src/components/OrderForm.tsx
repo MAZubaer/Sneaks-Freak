@@ -1,11 +1,12 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router'
-import type { Product } from '../lib/api.ts'
+import { getProduct, type Product } from '../lib/api.ts'
 import { formatPairs, formatTaka } from '../lib/format.ts'
 import {
   checkByKey,
   clearAttempt,
   confirmDuplicate,
+  confirmNewTotal,
   loadAttempt,
   newAttempt,
   RESEND_WINDOW_MS,
@@ -21,10 +22,12 @@ type FieldName = (typeof FIELD_NAMES)[number]
 
 /**
  * idle → sending → retrying → success (navigates away) / failed ("Check my order").
- * Also: checking (looking up a saved attempt by key), confirm-duplicate, and
- * stale (a saved attempt older than 10 minutes: finish or discard it).
+ * Also: checking (looking up a saved attempt by key, or reloading a changed
+ * price), confirm-duplicate, confirm-price (the price changed: order at the
+ * new total?) and stale (a saved attempt older than 10 minutes: finish or
+ * discard it).
  */
-type Phase = 'idle' | 'checking' | 'sending' | 'retrying' | 'failed' | 'confirm-duplicate' | 'stale'
+type Phase = 'idle' | 'checking' | 'sending' | 'retrying' | 'failed' | 'confirm-duplicate' | 'confirm-price' | 'stale'
 
 type Message = { tone: 'info' | 'warn' | 'error'; text: string } | null
 
@@ -43,9 +46,11 @@ type Props = {
   product: Product
   /** Called when the server says the stock changed, so the page can reload it. */
   onStockChanged: () => void
+  /** Called with the product reloaded after a price change, so the page shows it. */
+  onProductLoaded: (product: Product) => void
 }
 
-export default function OrderForm({ product, onStockChanged }: Props) {
+export default function OrderForm({ product, onStockChanged, onProductLoaded }: Props) {
   const navigate = useNavigate()
   const id = useId()
 
@@ -56,6 +61,8 @@ export default function OrderForm({ product, onStockChanged }: Props) {
   const [phone, setPhone] = useState(saved?.body.phone ?? '')
   const [quantity, setQuantity] = useState(saved?.body.quantity ?? 1)
   const [phase, setPhase] = useState<Phase>(saved ? 'checking' : 'idle')
+  /** The new total the customer is asked to confirm after a price change. */
+  const [newTotal, setNewTotal] = useState<number | null>(null)
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<FieldName, string>>>({})
   const [message, setMessage] = useState<Message>(
     saved ? { tone: 'info', text: 'Checking your earlier order…' } : null,
@@ -151,6 +158,14 @@ export default function OrderForm({ product, onStockChanged }: Props) {
         setMessage({ tone: 'error', text: result.message })
         onStockChanged()
         return
+      case 'rate-limited':
+        // Never retried: nothing was saved for this attempt.
+        releaseAttempt()
+        setMessage({ tone: 'error', text: result.message })
+        return
+      case 'price-changed':
+        void reloadPrice()
+        return
       case 'possible-duplicate':
         // Keep the attempt and its key: "yes" resends the same attempt.
         setPhase('confirm-duplicate')
@@ -167,6 +182,40 @@ export default function OrderForm({ product, onStockChanged }: Props) {
         focusFirstAction()
         return
     }
+  }
+
+  /** After PRICE_CHANGED: loads the new price and asks the customer to confirm the new total. */
+  async function reloadPrice() {
+    const attempt = attemptRef.current
+    if (!attempt || busyRef.current) return
+    busyRef.current = true
+    setPhase('checking')
+    setMessage({ tone: 'info', text: 'The price has changed. Loading the new price…' })
+    let fresh: Product
+    try {
+      fresh = await getProduct(attempt.body.productId)
+    } catch {
+      busyRef.current = false
+      if (!mountedRef.current) return
+      releaseAttempt()
+      setMessage({
+        tone: 'error',
+        text: "The price has changed, but we couldn't load the new price. No order was placed. Please reload the page.",
+      })
+      return
+    }
+    busyRef.current = false
+    if (!mountedRef.current) return
+
+    onProductLoaded(fresh)
+    const total = fresh.price * attempt.body.quantity
+    setNewTotal(total)
+    setPhase('confirm-price')
+    setMessage({
+      tone: 'warn',
+      text: `The price has changed to ${formatTaka(fresh.price)} a pair. Your new total is ${formatTaka(total)} for ${formatPairs(attempt.body.quantity)}. Order at the new price?`,
+    })
+    focusFirstAction()
   }
 
   /** Looks up the saved attempt by key, then shows the order, resends it or asks. */
@@ -218,7 +267,18 @@ export default function OrderForm({ product, onStockChanged }: Props) {
     event.preventDefault()
     if (lockRef.current || soldOut) return
     lockRef.current = true
-    void send(newAttempt({ productId: product.id, quantity: pairs, name, phone }))
+    void send(newAttempt({ productId: product.id, quantity: pairs, name, phone, total }))
+  }
+
+  function handleConfirmPrice() {
+    if (phase !== 'confirm-price' || !attemptRef.current || newTotal === null) return
+    void send(confirmNewTotal(attemptRef.current, newTotal))
+  }
+
+  function handleDeclinePrice() {
+    if (phase !== 'confirm-price') return
+    releaseAttempt()
+    setMessage({ tone: 'info', text: 'No order was placed. The new price is shown above.' })
   }
 
   function handleOrderAgain() {
@@ -416,6 +476,16 @@ export default function OrderForm({ product, onStockChanged }: Props) {
             Yes, order again
           </button>
           <button type="button" onClick={handleDontOrderAgain} className={secondaryButton}>
+            No, don't order
+          </button>
+        </div>
+      )}
+      {phase === 'confirm-price' && newTotal !== null && (
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <button ref={firstActionRef} type="button" onClick={handleConfirmPrice} className={primaryButton}>
+            Yes, order for {formatTaka(newTotal)}
+          </button>
+          <button type="button" onClick={handleDeclinePrice} className={secondaryButton}>
             No, don't order
           </button>
         </div>

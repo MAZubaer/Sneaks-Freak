@@ -18,15 +18,21 @@ final class OrderService
     /** Product shown in the demo stats; the shop sells a single product. */
     public const DEMO_PRODUCT_ID = 1;
 
+    /** At most this many new orders per IP address... */
+    public const RATE_LIMIT_ORDERS = 5;
+    /** ...in this window (a Postgres interval). */
+    public const RATE_LIMIT_WINDOW = '10 minutes';
+
     public function __construct(private readonly PDO $pdo)
     {
     }
 
     /**
      * @param OrderInput $order
+     * @param string $clientIp the customer's IP address, for the rate limit
      * @return Result
      */
-    public function placeOrder(string $key, array $order): array
+    public function placeOrder(string $key, array $order, string $clientIp): array
     {
         // Step 1: the phone is already normalised by OrderValidator.
         $hash = OrderValidator::requestHash($order);
@@ -59,7 +65,7 @@ final class OrderService
                  SELECT :key, :hash, p.id, :qty::int, :name, :phone, p.price * :qty::int
                  FROM products p WHERE p.id = :product_id
                  ON CONFLICT (idempotency_key) DO NOTHING
-                 RETURNING id'
+                 RETURNING id, total'
             );
             $insert->execute([
                 'key' => $key,
@@ -69,10 +75,10 @@ final class OrderService
                 'phone' => $order['phone'],
                 'product_id' => $order['productId'],
             ]);
-            $orderId = $insert->fetchColumn();
+            $inserted = $insert->fetch();
 
             // Step 6: no row came back.
-            if ($orderId === false) {
+            if ($inserted === false) {
                 $existing = $this->findOrderByKey($key);
                 $this->pdo->rollBack();
 
@@ -80,8 +86,23 @@ final class OrderService
                     ? self::existingOrderResult($existing, $hash)
                     : self::error(404, 'PRODUCT_NOT_FOUND', 'This product does not exist.');
             }
+            $orderId = (string) $inserted['id'];
 
-            // Step 7: reduce the stock.
+            // Step 6: the price is not what the customer saw.
+            if ((int) $inserted['total'] !== $order['total']) {
+                $this->pdo->rollBack();
+
+                return self::error(409, 'PRICE_CHANGED', 'The price has changed. Please check the new total.');
+            }
+
+            // Step 7: at most 5 new orders per IP address in 10 minutes.
+            if (!$this->recordForRateLimit($clientIp)) {
+                $this->pdo->rollBack();
+
+                return self::error(429, 'RATE_LIMITED', 'Too many orders from your network. Please try again in a few minutes.');
+            }
+
+            // Step 8: reduce the stock.
             $stock = $this->pdo->prepare(
                 'UPDATE products SET stock = stock - :qty
                  WHERE id = :product_id AND stock >= :qty'
@@ -93,10 +114,10 @@ final class OrderService
                 return self::error(409, 'OUT_OF_STOCK', 'Sorry, there are not enough pairs left for this order.');
             }
 
-            // Step 8.
+            // Step 9.
             $this->pdo->commit();
 
-            return ['status' => 201, 'body' => ['orderId' => (string) $orderId]];
+            return ['status' => 201, 'body' => ['orderId' => $orderId]];
         } catch (Throwable $e) {
             if ($this->pdo->inTransaction()) {
                 $this->pdo->rollBack();
@@ -176,6 +197,31 @@ final class OrderService
         $row = $stmt->fetch();
 
         return $row === false ? null : ['id' => (string) $row['id'], 'request_hash' => (string) $row['request_hash']];
+    }
+
+    /**
+     * Counts this address's new orders in the window and, if it is under the
+     * limit, records this one. The lock makes parallel requests from one
+     * address count one at a time. False means the limit is reached.
+     */
+    private function recordForRateLimit(string $ip): bool
+    {
+        $lock = $this->pdo->prepare('SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))');
+        $lock->execute(['lock_name' => 'ip:' . $ip]);
+
+        $window = "now() - interval '" . self::RATE_LIMIT_WINDOW . "'";
+        $this->pdo->prepare("DELETE FROM order_rate_limits WHERE ip = :ip AND created_at <= {$window}")
+            ->execute(['ip' => $ip]);
+
+        $count = $this->pdo->prepare('SELECT count(*) FROM order_rate_limits WHERE ip = :ip');
+        $count->execute(['ip' => $ip]);
+        if ((int) $count->fetchColumn() >= self::RATE_LIMIT_ORDERS) {
+            return false;
+        }
+
+        $this->pdo->prepare('INSERT INTO order_rate_limits (ip) VALUES (:ip)')->execute(['ip' => $ip]);
+
+        return true;
     }
 
     private function hasRecentOrder(string $phone, int $productId): bool

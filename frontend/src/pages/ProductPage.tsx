@@ -61,6 +61,7 @@ export default function ProductPage() {
 
   // Reload quietly: keep showing the product (and the form) while it loads.
   const reload = () => setReloads((n) => n + 1)
+  const showProduct = (product: Product) => setState({ status: 'ready', product })
 
   return (
     <Layout>
@@ -123,7 +124,7 @@ export default function ProductPage() {
               </div>
 
               <div className="mt-8">
-                <OrderForm product={state.product} onStockChanged={reload} />
+                <OrderForm product={state.product} onStockChanged={reload} onProductLoaded={showProduct} />
               </div>
             </>
           )}

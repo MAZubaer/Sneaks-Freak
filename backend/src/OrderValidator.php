@@ -8,7 +8,10 @@ namespace SneaksFreak;
  * Checks an order request, normalises the phone number and builds the
  * request hash that is compared when an idempotency key is reused.
  *
- * @phpstan-type OrderInput array{productId: int, quantity: int, name: string, phone: string, confirmDuplicate: bool}
+ * `total` is the total the browser showed. It is only compared with the
+ * database price (PRICE_CHANGED), never used as the price.
+ *
+ * @phpstan-type OrderInput array{productId: int, quantity: int, name: string, phone: string, total: int, confirmDuplicate: bool}
  */
 final class OrderValidator
 {
@@ -80,6 +83,11 @@ final class OrderValidator
             $errors['phone'] = 'Enter a Bangladeshi mobile number, such as 01712345678.';
         }
 
+        $total = $body['total'] ?? null;
+        if (!is_int($total) || $total < 0) {
+            $errors['total'] = 'The order total is missing. Reload the page and try again.';
+        }
+
         $confirmDuplicate = $body['confirmDuplicate'] ?? false;
         if (!is_bool($confirmDuplicate)) {
             $errors['confirmDuplicate'] = 'Must be true or false.';
@@ -89,19 +97,20 @@ final class OrderValidator
             return [null, $errors];
         }
 
-        /** @var int $productId @var int $quantity @var string $name @var string $phone @var bool $confirmDuplicate */
+        /** @var int $productId @var int $quantity @var string $name @var string $phone @var int $total @var bool $confirmDuplicate */
         return [[
             'productId' => $productId,
             'quantity' => $quantity,
             'name' => $name,
             'phone' => $phone,
+            'total' => $total,
             'confirmDuplicate' => $confirmDuplicate,
         ], []];
     }
 
     /**
-     * SHA-256 of product, quantity, name and phone. confirmDuplicate is
-     * left out on purpose.
+     * SHA-256 of product, quantity, name and phone. confirmDuplicate and
+     * total are left out on purpose: they are not order details.
      *
      * @param OrderInput $order
      */

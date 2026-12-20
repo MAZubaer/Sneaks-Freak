@@ -59,6 +59,36 @@ function order_service(): OrderService
     return $service ??= new OrderService(Database::connect());
 }
 
+/**
+ * The customer's IP address, for the rate limit. With TRUST_PROXY=true
+ * (Render), the last X-Forwarded-For entry: the one the proxy adds. Earlier
+ * entries can be sent by the customer, so they are never used. Otherwise, or
+ * when the header holds no valid address, the connection's address.
+ */
+function client_ip(): string
+{
+    $remote = normalise_ip($_SERVER['REMOTE_ADDR'] ?? '') ?? 'unknown';
+    if (strtolower(Config::get('TRUST_PROXY') ?? '') !== 'true') {
+        return $remote;
+    }
+    $header = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '';
+    $entries = is_string($header) ? explode(',', $header) : [];
+
+    return normalise_ip((string) end($entries)) ?? $remote;
+}
+
+/** One spelling per address (lower case, shortest IPv6 form), or null. */
+function normalise_ip(string $ip): ?string
+{
+    $ip = trim($ip);
+    if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+        return null;
+    }
+    $packed = inet_pton($ip);
+
+    return $packed === false ? null : (inet_ntop($packed) ?: null);
+}
+
 /** @param list<string> $allowed */
 function method_allowed(string $method, array $allowed): bool
 {
@@ -133,7 +163,7 @@ if ($path === '/api/orders') {
         return;
     }
 
-    $result = order_service()->placeOrder($key, $order);
+    $result = order_service()->placeOrder($key, $order, client_ip());
     send_json($result['status'], $result['body']);
     return;
 }

@@ -9,6 +9,8 @@ export type OrderBody = {
   quantity: number
   name: string
   phone: string
+  /** The total the customer saw; the server only compares it with its price. */
+  total: number
   confirmDuplicate?: boolean
 }
 
@@ -25,6 +27,9 @@ export type OrderResult =
   | { kind: 'key-reused'; orderId: string; message: string }
   | { kind: 'out-of-stock'; message: string }
   | { kind: 'possible-duplicate'; message: string }
+  | { kind: 'price-changed' }
+  /** 429: never retried. */
+  | { kind: 'rate-limited'; message: string }
   /** Timeout, network error, 5xx or an unexpected answer: keep the key. */
   | { kind: 'failed' }
 
@@ -46,6 +51,11 @@ export function newAttempt(body: OrderBody): Attempt {
 /** Same attempt and key, with the customer's "order again" answer. */
 export function confirmDuplicate(attempt: Attempt): Attempt {
   return { ...attempt, body: { ...attempt.body, confirmDuplicate: true } }
+}
+
+/** Same attempt and key, with the new total the customer agreed to. */
+export function confirmNewTotal(attempt: Attempt, total: number): Attempt {
+  return { ...attempt, body: { ...attempt.body, total } }
 }
 
 // ---------------------------------------------------------------------------
@@ -109,14 +119,15 @@ function parseAttempt(raw: string): Attempt | null {
     if (typeof key !== 'string' || !UUID.test(key)) return null
     if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return null
     if (typeof body !== 'object' || body === null) return null
-    const { productId, quantity, name, phone, confirmDuplicate } = body as Record<string, unknown>
+    const { productId, quantity, name, phone, total, confirmDuplicate } = body as Record<string, unknown>
     if (typeof productId !== 'number' || typeof quantity !== 'number') return null
+    if (typeof total !== 'number') return null
     if (typeof name !== 'string' || typeof phone !== 'string') return null
     if (confirmDuplicate !== undefined && typeof confirmDuplicate !== 'boolean') return null
     return {
       key,
       createdAt,
-      body: { productId, quantity, name, phone, ...(confirmDuplicate ? { confirmDuplicate } : {}) },
+      body: { productId, quantity, name, phone, total, ...(confirmDuplicate ? { confirmDuplicate } : {}) },
     }
   } catch {
     return null
@@ -186,6 +197,14 @@ export async function sendOnce(attempt: Attempt): Promise<OrderResult> {
         return { kind: 'out-of-stock', message: 'Sorry, there are not enough pairs left for this order.' }
       case 'POSSIBLE_DUPLICATE':
         return { kind: 'possible-duplicate', message: 'You just ordered this. Order again?' }
+      case 'PRICE_CHANGED':
+        return { kind: 'price-changed' }
+    }
+  }
+  if (status === 429) {
+    return {
+      kind: 'rate-limited',
+      message: 'Too many orders have come from your network in the last few minutes. No order was placed. Please try again in a few minutes.',
     }
   }
   return { kind: 'failed' }
@@ -200,7 +219,7 @@ type RetryHooks = {
 
 /**
  * Sends the attempt, retrying after 1, 2 and 4 seconds with the same key and
- * body on a timeout, network error or 5xx. A final `failed` means
+ * body on a timeout, network error or 5xx (never on 429). A final `failed` means
  * "show Check my order and keep the attempt".
  */
 export async function sendWithRetries(
