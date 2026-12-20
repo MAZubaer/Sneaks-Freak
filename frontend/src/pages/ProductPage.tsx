@@ -1,10 +1,103 @@
-// Placeholder for Phase 1. The real product page and order form come in Phase 3.
+import { useEffect, useState } from 'react'
+import Layout from '../components/Layout.tsx'
+import OrderForm from '../components/OrderForm.tsx'
+import SneakerArt from '../components/SneakerArt.tsx'
+import { getProduct, HttpError, type Product } from '../lib/api.ts'
+import { formatTaka } from '../lib/format.ts'
+
+const PRODUCT_ID = 1
+
+type LoadState =
+  | { status: 'loading' }
+  | { status: 'ready'; product: Product }
+  | { status: 'missing' }
+  | { status: 'error' }
+
 export default function ProductPage() {
+  const [state, setState] = useState<LoadState>({ status: 'loading' })
+  const [reloads, setReloads] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    getProduct(PRODUCT_ID, controller.signal)
+      .then((product) => setState({ status: 'ready', product }))
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return
+        setState(error instanceof HttpError && error.status === 404 ? { status: 'missing' } : { status: 'error' })
+      })
+    return () => controller.abort()
+  }, [reloads])
+
+  // Reload quietly: keep showing the product (and the form) while it loads.
+  const reload = () => setReloads((n) => n + 1)
+
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-2 bg-white p-6 text-center text-gray-900">
-      <h1 className="text-3xl font-bold">Sneaks Freak</h1>
-      <p className="text-gray-600">Freaky about sneakers. Strict about orders.</p>
-      <p className="text-sm text-gray-400">Coming soon.</p>
-    </main>
+    <Layout>
+      <div className="grid gap-8 md:grid-cols-2 md:gap-12">
+        <div className="rounded-3xl bg-orange-100 p-6 sm:p-10 md:self-start dark:bg-stone-500">
+          <SneakerArt className="h-auto w-full" />
+        </div>
+
+        <section aria-labelledby="product-name">
+          {state.status === 'loading' && (
+            <p role="status" className="text-stone-600 dark:text-stone-400">
+              Loading sneakers…
+            </p>
+          )}
+
+          {state.status === 'missing' && (
+            <p role="alert" className="text-red-700 dark:text-red-300">
+              Sorry, this product is no longer available.
+            </p>
+          )}
+
+          {state.status === 'error' && (
+            <div role="alert" className="space-y-3">
+              <p className="text-red-700 dark:text-red-300">We couldn't load the product.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setState({ status: 'loading' })
+                  reload()
+                }}
+                className="h-12 rounded-lg border border-stone-300 px-4 font-semibold hover:bg-stone-100 dark:border-stone-700 dark:hover:bg-stone-800"
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {state.status === 'ready' && (
+            <>
+              <h1 id="product-name" className="text-3xl font-black tracking-tight sm:text-4xl">
+                {state.product.name}
+              </h1>
+              <p className="mt-2 text-lg text-stone-700 dark:text-stone-300">
+                Everyday white canvas sneakers, Size 42
+              </p>
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <p className="text-3xl font-bold">
+                  {formatTaka(state.product.price)}
+                  <span className="sr-only"> per pair</span>
+                </p>
+                {state.product.stock > 0 ? (
+                  <p className="rounded-full bg-emerald-100 px-3 py-1 text-sm font-semibold text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200">
+                    {state.product.stock} {state.product.stock === 1 ? 'pair' : 'pairs'} left
+                  </p>
+                ) : (
+                  <p className="rounded-full bg-red-100 px-3 py-1 text-sm font-semibold text-red-900 dark:bg-red-950 dark:text-red-200">
+                    Sold out
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-8">
+                <OrderForm product={state.product} onStockChanged={reload} />
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    </Layout>
   )
 }
