@@ -1,0 +1,34 @@
+{
+    "name": "sneaks-freak/backend",
+    "description": "Sneaks Freak API",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.2",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-pdo": "*",
+        "ext-pdo_pgsql": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "SneaksFreak\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "SneaksFreak\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.2.12"
+        },
+        "sort-packages": true
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11"
+    }
+}

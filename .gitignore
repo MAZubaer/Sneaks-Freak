@@ -1,0 +1,32 @@
+# Private planning notes (kept out of the repository)
+PLAN.md
+CLAUDE.md
+
+# Environment files: everything except the example
+.env*
+!.env.example
+
+# Dependencies
+node_modules/
+vendor/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Test output
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+.phpunit.cache/
+.phpunit.result.cache
+coverage/
+
+# Local tool settings
+.claude/settings.local.json
+
+# OS and editor files
+.DS_Store
+Thumbs.db
