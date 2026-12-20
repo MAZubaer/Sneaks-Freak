@@ -1,15 +1,30 @@
-import { useId, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router'
 import type { Product } from '../lib/api.ts'
 import { formatPairs, formatTaka } from '../lib/format.ts'
-import { confirmDuplicate, newAttempt, sendAttempt, type Attempt } from '../lib/orderClient.ts'
+import {
+  checkByKey,
+  clearAttempt,
+  confirmDuplicate,
+  loadAttempt,
+  newAttempt,
+  RESEND_WINDOW_MS,
+  saveAttempt,
+  sendWithRetries,
+  type Attempt,
+  type OrderResult,
+} from '../lib/orderClient.ts'
 
 const MAX_QUANTITY = 10
 const FIELD_NAMES = ['name', 'phone', 'quantity'] as const
 type FieldName = (typeof FIELD_NAMES)[number]
 
-/** idle → sending → success (navigates away) / failed; plus the duplicate question. */
-type Phase = 'idle' | 'sending' | 'confirm-duplicate' | 'failed'
+/**
+ * idle → sending → retrying → success (navigates away) / failed ("Check my order").
+ * Also: checking (looking up a saved attempt by key), confirm-duplicate, and
+ * stale (a saved attempt older than 10 minutes: finish or discard it).
+ */
+type Phase = 'idle' | 'checking' | 'sending' | 'retrying' | 'failed' | 'confirm-duplicate' | 'stale'
 
 type Message = { tone: 'info' | 'warn' | 'error'; text: string } | null
 
@@ -18,6 +33,11 @@ const messageClass = {
   warn: 'rounded-lg border border-amber-300 bg-amber-50 p-3 font-semibold text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100',
   error: 'rounded-lg border border-red-300 bg-red-50 p-3 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200',
 }
+
+const secondaryButton =
+  'h-12 rounded-lg border border-stone-300 px-4 font-semibold hover:bg-stone-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 dark:border-stone-700 dark:hover:bg-stone-800'
+const primaryButton =
+  'h-12 rounded-lg bg-orange-600 px-4 font-semibold text-white hover:bg-orange-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500'
 
 type Props = {
   product: Product
@@ -29,22 +49,29 @@ export default function OrderForm({ product, onStockChanged }: Props) {
   const navigate = useNavigate()
   const id = useId()
 
-  const [name, setName] = useState('')
-  const [phone, setPhone] = useState('')
-  const [quantity, setQuantity] = useState(1)
-  const [phase, setPhase] = useState<Phase>('idle')
+  // An attempt saved before a refresh (or in another tab), read once.
+  const [saved] = useState(loadAttempt)
+
+  const [name, setName] = useState(saved?.body.name ?? '')
+  const [phone, setPhone] = useState(saved?.body.phone ?? '')
+  const [quantity, setQuantity] = useState(saved?.body.quantity ?? 1)
+  const [phase, setPhase] = useState<Phase>(saved ? 'checking' : 'idle')
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<FieldName, string>>>({})
-  const [message, setMessage] = useState<Message>(null)
+  const [message, setMessage] = useState<Message>(
+    saved ? { tone: 'info', text: 'Checking your earlier order…' } : null,
+  )
 
   // Synchronous locks: state updates are not visible until the next render,
   // so rapid clicks could slip through a state-only check.
-  const lockRef = useRef(false) // an attempt is in progress
-  const inFlightRef = useRef(false) // a request is on the wire
-  const attemptRef = useRef<Attempt | null>(null)
+  const lockRef = useRef(saved !== null) // an attempt is in progress
+  const busyRef = useRef(false) // a send or check is running
+  const attemptRef = useRef<Attempt | null>(saved)
+  const mountedRef = useRef(false)
+  const recoveryStartedRef = useRef(false)
 
   const nameRef = useRef<HTMLInputElement>(null)
   const phoneRef = useRef<HTMLInputElement>(null)
-  const yesRef = useRef<HTMLButtonElement>(null)
+  const firstActionRef = useRef<HTMLButtonElement>(null)
 
   const soldOut = product.stock <= 0
   const maxQuantity = Math.max(1, Math.min(MAX_QUANTITY, product.stock))
@@ -52,33 +79,53 @@ export default function OrderForm({ product, onStockChanged }: Props) {
   const total = product.price * pairs
   const locked = phase !== 'idle' || soldOut
 
+  /** Forgets the attempt and unlocks the form. */
   function releaseAttempt() {
+    if (attemptRef.current) clearAttempt(attemptRef.current.key)
     attemptRef.current = null
     lockRef.current = false
     setPhase('idle')
   }
 
+  /** Forgets the attempt and shows the order. The form stays locked. */
+  function showOrder(orderId: string) {
+    if (attemptRef.current) clearAttempt(attemptRef.current.key)
+    attemptRef.current = null
+    navigate(`/orders/${orderId}`, { replace: true })
+  }
+
+  function focusFirstAction() {
+    requestAnimationFrame(() => firstActionRef.current?.focus())
+  }
+
   async function send(attempt: Attempt) {
-    if (inFlightRef.current) return
-    inFlightRef.current = true
+    if (busyRef.current) return
+    busyRef.current = true
     attemptRef.current = attempt
+    saveAttempt(attempt) // saved before sending, so a refresh can recover it
     setPhase('sending')
     setFieldErrors({})
     setMessage({ tone: 'info', text: 'Placing your order…' })
 
-    const result = await sendAttempt(attempt)
-    inFlightRef.current = false
+    const result = await sendWithRetries(attempt, {
+      onRetrying: () => {
+        if (!mountedRef.current) return
+        setPhase('retrying')
+        setMessage({ tone: 'info', text: 'Connection problem. Retrying…' })
+      },
+      // Stop if the customer left the page; the attempt stays saved.
+      shouldStop: () => !mountedRef.current,
+    })
+    busyRef.current = false
+    if (!mountedRef.current || result.kind === 'stopped') return
+    handleResult(result)
+  }
 
+  function handleResult(result: OrderResult) {
     switch (result.kind) {
       case 'success':
-        attemptRef.current = null
-        setMessage({ tone: 'info', text: 'Order placed.' })
-        // Keep the form locked: this page is being replaced.
-        navigate(`/orders/${result.orderId}`, { replace: true })
-        return
       case 'key-reused':
-        attemptRef.current = null
-        navigate(`/orders/${result.orderId}`, { replace: true })
+        showOrder(result.orderId)
         return
       case 'invalid': {
         releaseAttempt()
@@ -108,15 +155,64 @@ export default function OrderForm({ product, onStockChanged }: Props) {
         // Keep the attempt and its key: "yes" resends the same attempt.
         setPhase('confirm-duplicate')
         setMessage({ tone: 'warn', text: result.message })
-        requestAnimationFrame(() => yesRef.current?.focus())
+        focusFirstAction()
         return
       case 'failed':
-        // Keep the attempt and its key, so trying again cannot create a second order.
+        // All retries failed. Keep the attempt and its key.
         setPhase('failed')
-        setMessage({ tone: 'error', text: result.message })
+        setMessage({
+          tone: 'error',
+          text: "We couldn't confirm your order yet. Your order details are saved, so checking again won't create a second order.",
+        })
+        focusFirstAction()
         return
     }
   }
+
+  /** Looks up the saved attempt by key, then shows the order, resends it or asks. */
+  async function recover() {
+    const attempt = attemptRef.current
+    if (!attempt || busyRef.current) return
+    busyRef.current = true
+    const check = await checkByKey(attempt.key)
+    busyRef.current = false
+    if (!mountedRef.current) return
+
+    if (check.kind === 'found') {
+      showOrder(check.orderId)
+    } else if (check.kind === 'failed') {
+      setPhase('failed')
+      setMessage({
+        tone: 'error',
+        text: "We couldn't check your order. Your order details are saved, so checking again won't create a second order.",
+      })
+      focusFirstAction()
+    } else if (Date.now() - attempt.createdAt < RESEND_WINDOW_MS) {
+      await send(attempt)
+    } else {
+      setPhase('stale')
+      setMessage({
+        tone: 'warn',
+        text: "You started this order more than 10 minutes ago, but it didn't go through. Finish it or discard it?",
+      })
+      focusFirstAction()
+    }
+  }
+
+  // On page load with a saved attempt: keep the form locked and check by key.
+  const startRecovery = useEffectEvent(() => {
+    if (recoveryStartedRef.current || !attemptRef.current) return
+    recoveryStartedRef.current = true
+    void recover()
+  })
+
+  useEffect(() => {
+    mountedRef.current = true
+    startRecovery()
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -131,13 +227,28 @@ export default function OrderForm({ product, onStockChanged }: Props) {
   }
 
   function handleDontOrderAgain() {
+    if (phase !== 'confirm-duplicate') return
     releaseAttempt()
     setMessage({ tone: 'info', text: 'No new order was placed.' })
   }
 
-  function handleTryAgain() {
-    if (phase !== 'failed' || !attemptRef.current) return
-    void send(attemptRef.current)
+  function handleCheckMyOrder() {
+    if (phase !== 'failed' || busyRef.current) return
+    setPhase('checking')
+    setMessage({ tone: 'info', text: 'Checking your order…' })
+    void recover()
+  }
+
+  function handleFinish() {
+    if (phase !== 'stale' || !attemptRef.current) return
+    // Same key and details; the new time lets a later refresh resend it.
+    void send({ ...attemptRef.current, createdAt: Date.now() })
+  }
+
+  function handleDiscard() {
+    if (phase !== 'stale') return
+    releaseAttempt()
+    setMessage({ tone: 'info', text: 'Your earlier order was discarded. No order was placed.' })
   }
 
   function clearFieldError(field: FieldName) {
@@ -149,11 +260,16 @@ export default function OrderForm({ product, onStockChanged }: Props) {
     })
   }
 
-  const buttonLabel = soldOut
-    ? 'Sold out'
-    : phase === 'sending'
-      ? 'Placing order…'
-      : `Order ${formatPairs(pairs)} · ${formatTaka(total)}`
+  const buttonLabel =
+    phase === 'checking'
+      ? 'Checking your order…'
+      : phase === 'sending'
+        ? 'Placing order…'
+        : phase === 'retrying'
+          ? 'Retrying…'
+          : soldOut
+            ? 'Sold out'
+            : `Order ${formatPairs(pairs)} · ${formatTaka(total)}`
 
   const inputClass =
     'block h-12 w-full rounded-lg border bg-white px-3 text-base text-stone-900 placeholder:text-stone-400 ' +
@@ -166,7 +282,7 @@ export default function OrderForm({ product, onStockChanged }: Props) {
   const errorClass = 'mt-1 text-sm text-red-700 dark:text-red-300'
 
   return (
-    <form onSubmit={handleSubmit} noValidate aria-busy={phase === 'sending'} className="space-y-5">
+    <form onSubmit={handleSubmit} noValidate aria-busy={phase === 'sending' || phase === 'retrying' || phase === 'checking'} className="space-y-5">
       <fieldset disabled={locked} className="space-y-5">
         <legend className="sr-only">Your details</legend>
 
@@ -296,30 +412,27 @@ export default function OrderForm({ product, onStockChanged }: Props) {
 
       {phase === 'confirm-duplicate' && (
         <div className="flex flex-col gap-2 sm:flex-row">
-          <button
-            ref={yesRef}
-            type="button"
-            onClick={handleOrderAgain}
-            className="h-12 rounded-lg bg-orange-600 px-4 font-semibold text-white hover:bg-orange-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
-          >
+          <button ref={firstActionRef} type="button" onClick={handleOrderAgain} className={primaryButton}>
             Yes, order again
           </button>
-          <button
-            type="button"
-            onClick={handleDontOrderAgain}
-            className="h-12 rounded-lg border border-stone-300 px-4 font-semibold hover:bg-stone-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 dark:border-stone-700 dark:hover:bg-stone-800"
-          >
+          <button type="button" onClick={handleDontOrderAgain} className={secondaryButton}>
             No, don't order
           </button>
         </div>
       )}
+      {phase === 'stale' && (
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <button ref={firstActionRef} type="button" onClick={handleFinish} className={primaryButton}>
+            Finish my order
+          </button>
+          <button type="button" onClick={handleDiscard} className={secondaryButton}>
+            Discard it
+          </button>
+        </div>
+      )}
       {phase === 'failed' && (
-        <button
-          type="button"
-          onClick={handleTryAgain}
-          className="h-12 w-full rounded-lg border border-stone-300 px-4 font-semibold hover:bg-stone-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 dark:border-stone-700 dark:hover:bg-stone-800"
-        >
-          Try again
+        <button ref={firstActionRef} type="button" onClick={handleCheckMyOrder} className={`${primaryButton} w-full`}>
+          Check my order
         </button>
       )}
     </form>

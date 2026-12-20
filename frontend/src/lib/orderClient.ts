@@ -1,6 +1,6 @@
 // One purchase attempt = one idempotency key = at most one order.
-// Phase 3: the key and the request. Timeouts, retries and localStorage
-// recovery are added in Phase 4.
+// This file holds the key, the saved attempt, timeouts, retries and the
+// check-by-key used for recovery (PLAN.md section 7).
 
 import { readApiError } from './api.ts'
 
@@ -25,11 +25,19 @@ export type OrderResult =
   | { kind: 'key-reused'; orderId: string; message: string }
   | { kind: 'out-of-stock'; message: string }
   | { kind: 'possible-duplicate'; message: string }
-  /** Network error, 5xx or an unexpected answer: keep the key and try again. */
-  | { kind: 'failed'; message: string }
+  /** Timeout, network error, 5xx or an unexpected answer: keep the key. */
+  | { kind: 'failed' }
 
-const FAILED_MESSAGE =
-  "We couldn't confirm your order. Try again: it won't create a second order."
+export type CheckResult = { kind: 'found'; orderId: string } | { kind: 'missing' } | { kind: 'failed' }
+
+export const REQUEST_TIMEOUT_MS = 10_000
+export const RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const
+/** A saved attempt younger than this is resent automatically after a refresh. */
+export const RESEND_WINDOW_MS = 10 * 60_000
+
+// ---------------------------------------------------------------------------
+// Attempts
+// ---------------------------------------------------------------------------
 
 export function newAttempt(body: OrderBody): Attempt {
   return { key: newKey(), body, createdAt: Date.now() }
@@ -40,45 +48,119 @@ export function confirmDuplicate(attempt: Attempt): Attempt {
   return { ...attempt, body: { ...attempt.body, confirmDuplicate: true } }
 }
 
-export async function sendAttempt(attempt: Attempt): Promise<OrderResult> {
-  let response: Response
-  try {
-    response = await fetch('/api/orders', {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'Idempotency-Key': attempt.key,
-      },
-      body: JSON.stringify(attempt.body),
-    })
-  } catch {
-    return { kind: 'failed', message: FAILED_MESSAGE }
-  }
+// ---------------------------------------------------------------------------
+// Saved attempt: localStorage, or memory when localStorage is unavailable
+// ---------------------------------------------------------------------------
 
-  const data: unknown = await response.json().catch(() => null)
+const STORAGE_KEY = 'sneaks-freak:attempt'
+let memoryAttempt: Attempt | null = null
+
+export function saveAttempt(attempt: Attempt): void {
+  memoryAttempt = attempt
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(attempt))
+  } catch {
+    // Private mode, blocked storage or a full quota: memory only.
+  }
+}
+
+export function loadAttempt(): Attempt | null {
+  if (memoryAttempt) return memoryAttempt
+  let raw: string | null
+  try {
+    raw = window.localStorage.getItem(STORAGE_KEY)
+  } catch {
+    return null
+  }
+  if (raw === null) return null
+  const attempt = parseAttempt(raw)
+  if (attempt === null) {
+    clearStored(null)
+  }
+  return attempt
+}
+
+/** Forgets the attempt with this key (and never another tab's newer one). */
+export function clearAttempt(key: string): void {
+  if (memoryAttempt?.key === key) memoryAttempt = null
+  clearStored(key)
+}
+
+function clearStored(key: string | null): void {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return
+    const saved = parseAttempt(raw)
+    if (key === null || saved === null || saved.key === key) {
+      window.localStorage.removeItem(STORAGE_KEY)
+    }
+  } catch {
+    // Storage unavailable: nothing saved there.
+  }
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function parseAttempt(raw: string): Attempt | null {
+  try {
+    const value: unknown = JSON.parse(raw)
+    if (typeof value !== 'object' || value === null) return null
+    const { key, body, createdAt } = value as Record<string, unknown>
+    if (typeof key !== 'string' || !UUID.test(key)) return null
+    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return null
+    if (typeof body !== 'object' || body === null) return null
+    const { productId, quantity, name, phone, confirmDuplicate } = body as Record<string, unknown>
+    if (typeof productId !== 'number' || typeof quantity !== 'number') return null
+    if (typeof name !== 'string' || typeof phone !== 'string') return null
+    if (confirmDuplicate !== undefined && typeof confirmDuplicate !== 'boolean') return null
+    return {
+      key,
+      createdAt,
+      body: { productId, quantity, name, phone, ...(confirmDuplicate ? { confirmDuplicate } : {}) },
+    }
+  } catch {
+    return null
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/** One POST with a 10-second timeout. */
+export async function sendOnce(attempt: Attempt): Promise<OrderResult> {
+  const reply = await fetchJson('/api/orders', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'Idempotency-Key': attempt.key,
+    },
+    body: JSON.stringify(attempt.body),
+  })
+  if (reply === null) return { kind: 'failed' }
+
+  const { status, data } = reply
   const error = readApiError(data)
 
-  if (response.status === 200 || response.status === 201) {
+  if (status === 200 || status === 201) {
     const orderId = (data as { orderId?: unknown } | null)?.orderId
     if (typeof orderId === 'string') return { kind: 'success', orderId }
   }
-  if (response.status === 400) {
+  if (status === 400) {
     return {
       kind: 'invalid',
       message: error?.message ?? 'Please check the highlighted fields.',
       fields: error?.fields ?? {},
     }
   }
-  if (response.status === 404) {
+  if (status === 404) {
     return { kind: 'not-found', message: 'Sorry, this product is no longer available.' }
   }
-  if (response.status === 409) {
+  if (status === 409) {
     switch (error?.code) {
       case 'KEY_REUSED':
-        if (error.orderId) {
-          return { kind: 'key-reused', orderId: error.orderId, message: error.message }
-        }
+        if (error.orderId) return { kind: 'key-reused', orderId: error.orderId, message: error.message }
         break
       case 'OUT_OF_STOCK':
         return { kind: 'out-of-stock', message: 'Sorry, there are not enough pairs left for this order.' }
@@ -86,7 +168,71 @@ export async function sendAttempt(attempt: Attempt): Promise<OrderResult> {
         return { kind: 'possible-duplicate', message: 'You just ordered this. Order again?' }
     }
   }
-  return { kind: 'failed', message: FAILED_MESSAGE }
+  return { kind: 'failed' }
+}
+
+type RetryHooks = {
+  /** Called before each wait; retry is 1, 2 or 3. */
+  onRetrying?: (retry: number) => void
+  /** Return true to stop retrying (the attempt stays saved). */
+  shouldStop?: () => boolean
+}
+
+/**
+ * Sends the attempt, retrying after 1, 2 and 4 seconds with the same key and
+ * body on a timeout, network error or 5xx. A final `failed` means
+ * "show Check my order and keep the attempt".
+ */
+export async function sendWithRetries(
+  attempt: Attempt,
+  hooks: RetryHooks = {},
+): Promise<OrderResult | { kind: 'stopped' }> {
+  let result = await sendOnce(attempt)
+  for (let retry = 0; retry < RETRY_DELAYS_MS.length && result.kind === 'failed'; retry++) {
+    if (hooks.shouldStop?.()) return { kind: 'stopped' }
+    hooks.onRetrying?.(retry + 1)
+    await sleep(RETRY_DELAYS_MS[retry])
+    if (hooks.shouldStop?.()) return { kind: 'stopped' }
+    result = await sendOnce(attempt)
+  }
+  return result
+}
+
+/** Asks whether an order exists for this key. */
+export async function checkByKey(key: string): Promise<CheckResult> {
+  const reply = await fetchJson(`/api/orders/by-key/${encodeURIComponent(key)}`, {
+    headers: { Accept: 'application/json' },
+  })
+  if (reply === null) return { kind: 'failed' }
+  if (reply.status === 404) return { kind: 'missing' }
+  const orderId = (reply.data as { orderId?: unknown } | null)?.orderId
+  if (reply.status === 200 && typeof orderId === 'string') return { kind: 'found', orderId }
+  return { kind: 'failed' }
+}
+
+/** Fetch with a timeout covering the whole reply. Null on timeout or network error. */
+async function fetchJson(url: string, init: RequestInit): Promise<{ status: number; data: unknown } | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal })
+    const text = await response.text()
+    let data: unknown = null
+    try {
+      data = text === '' ? null : JSON.parse(text)
+    } catch {
+      data = null
+    }
+    return { status: response.status, data }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function newKey(): string {
