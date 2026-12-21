@@ -26,7 +26,8 @@ use Throwable;
  * can give each customer their own IP address with X-Forwarded-For; requests
  * without that header use the connection's address (127.0.0.1), as with
  * TRUST_PROXY=false. One extra server has DEMO_MODE=true (demo stats) and one
- * has TRUST_PROXY=false (X-Forwarded-For must be ignored).
+ * has TRUST_PROXY=false (X-Forwarded-For must be ignored). Only these two
+ * extra servers have IP_DEBUG=true.
  */
 final class OrdersTest extends TestCase
 {
@@ -40,7 +41,7 @@ final class OrdersTest extends TestCase
     private const PRODUCT_ID = 1;
     private const PRICE = 1850;
     private const START_STOCK = 50;
-    private const RATE_LIMIT = 5;
+    private const RATE_LIMIT = 20;
     private const LOCALHOST = '127.0.0.1';
 
     /** @var list<array{process: resource, port: int, log: string}> */
@@ -323,26 +324,28 @@ final class OrdersTest extends TestCase
     }
 
     // ---------------------------------------------------------------
-    // Rate limit: at most 5 new orders per IP address per 10 minutes
+    // Rate limit: at most 20 new orders per IP address per 10 minutes
     // ---------------------------------------------------------------
 
     #[DataProvider('fiveRuns')]
-    public function testTwentyParallelRequestsFromOneIpCreateAtMostFiveOrders(int $run): void
+    public function testTwentyParallelRequestsFromOneIpStopAtTheLimit(int $run): void
     {
-        // Different keys and phones: no other rule stops them, only the limit.
+        // 10 orders already, then 20 parallel requests with different keys
+        // and phones (no other rule stops them): only 10 more fit.
+        $earlier = self::placeOrders(10);
         $requests = [];
         for ($i = 0; $i < self::SERVER_COUNT; $i++) {
-            $requests[] = ['key' => self::uuid(), 'body' => self::orderBody(phone: self::phone($i))];
+            $requests[] = ['key' => self::uuid(), 'body' => self::orderBody(phone: self::phone(100 + $i))];
         }
 
         $responses = self::parallelPost($requests);
 
-        self::assertSame(['201' => 5, '429 RATE_LIMITED' => 15], self::outcomes($responses), "run $run");
+        self::assertSame(['201' => 10, '429 RATE_LIMITED' => 10], self::outcomes($responses), "run $run");
         self::assertSame(self::RATE_LIMIT, self::orderCount());
-        self::assertSame(self::START_STOCK - self::RATE_LIMIT, self::stock(), 'Stock reduced 5 times.');
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT, self::stock(), 'Stock reduced 20 times.');
         self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
 
-        $created = [];
+        $created = array_column($earlier, 0);
         foreach ($responses as $i => $response) {
             if ($response['status'] === 201) {
                 $created[] = $requests[$i]['key'];
@@ -356,11 +359,11 @@ final class OrdersTest extends TestCase
 
     public function testRepeatsOfExistingKeysNeverCountTowardsTheLimit(): void
     {
-        [$firstKey, $firstId] = self::placeOrders(4)[0];
+        [$firstKey, $firstId] = self::placeOrders(self::RATE_LIMIT - 1)[0];
 
         // 20 parallel requests with one new key: one order, counted once.
         $key = self::uuid();
-        $responses = self::parallelPost(array_fill(0, self::SERVER_COUNT, ['key' => $key, 'body' => self::orderBody(phone: self::phone(4))]));
+        $responses = self::parallelPost(array_fill(0, self::SERVER_COUNT, ['key' => $key, 'body' => self::orderBody(phone: self::phone(100))]));
         self::assertSame(['200' => 19, '201' => 1], self::outcomes($responses));
         self::assertSame(self::RATE_LIMIT, self::orderCount());
         self::assertEquals([self::LOCALHOST => self::RATE_LIMIT], self::rateLimitRows());
@@ -373,7 +376,7 @@ final class OrdersTest extends TestCase
         }
 
         // A new key is refused.
-        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(5)));
+        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(101)));
         self::assertSame(429, $refused['status']);
         self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
 
@@ -386,7 +389,7 @@ final class OrdersTest extends TestCase
     {
         self::placeOrders(self::RATE_LIMIT);
         $key = self::uuid();
-        $body = self::orderBody(phone: self::phone(self::RATE_LIMIT));
+        $body = self::orderBody(phone: self::phone(100));
 
         $refused = self::post($key, $body);
         self::assertSame(429, $refused['status']);
@@ -409,12 +412,13 @@ final class OrdersTest extends TestCase
 
     public function testXForwardedForIsIgnoredWithoutTrustProxy(): void
     {
-        for ($i = 0; $i < self::RATE_LIMIT; $i++) {
-            $created = self::post(self::uuid(), self::orderBody(phone: self::phone($i)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.' . (10 + $i)]);
-            self::assertSame(201, $created['status']);
-        }
+        // 19 orders from 127.0.0.1 (no header), then requests to the
+        // TRUST_PROXY=false server, each claiming another address.
+        self::placeOrders(self::RATE_LIMIT - 1);
+        $created = self::post(self::uuid(), self::orderBody(phone: self::phone(100)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.10']);
+        self::assertSame(201, $created['status']);
 
-        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(9)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.99']);
+        $refused = self::post(self::uuid(), self::orderBody(phone: self::phone(101)), self::NO_PROXY_SERVER, ['X-Forwarded-For: 203.0.113.99']);
 
         self::assertSame(429, $refused['status']);
         self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
@@ -425,35 +429,79 @@ final class OrdersTest extends TestCase
 
     public function testTrustProxyLimitsTheAddressTheProxyAdds(): void
     {
+        // A customer can put anything before the proxy's entry; only the last counts.
+        $requests = [];
+        for ($i = 0; $i < self::RATE_LIMIT; $i++) {
+            $requests[] = [
+                'key' => self::uuid(),
+                'body' => self::orderBody(phone: self::phone($i)),
+                'headers' => ['X-Forwarded-For: 198.51.100.' . $i . ', 203.0.113.7'],
+            ];
+        }
+        self::assertSame(['201' => self::RATE_LIMIT], self::outcomes(self::parallelPost($requests)));
+
         $post = static fn (int $phone, ?string $forwardedFor): array => self::post(
             self::uuid(),
             self::orderBody(phone: self::phone($phone)),
             0, // TRUST_PROXY=true
             $forwardedFor === null ? [] : ['X-Forwarded-For: ' . $forwardedFor],
         );
-
-        // A customer can put anything before the proxy's entry; only the last counts.
-        for ($i = 0; $i < self::RATE_LIMIT; $i++) {
-            self::assertSame(201, $post($i, '198.51.100.' . $i . ', 203.0.113.7')['status']);
-        }
-        $refused = $post(5, '203.0.113.7');
+        $refused = $post(100, '203.0.113.7');
         self::assertSame(429, $refused['status']);
         self::assertSame('RATE_LIMITED', $refused['body']['error']['code']);
 
         // Another address has its own limit.
-        self::assertSame(201, $post(6, '203.0.113.8')['status']);
+        self::assertSame(201, $post(101, '203.0.113.8')['status']);
         // IPv6 written in long form is stored in one short form.
-        self::assertSame(201, $post(7, '2001:DB8:0:0:0:0:0:1')['status']);
+        self::assertSame(201, $post(102, '2001:DB8:0:0:0:0:0:1')['status']);
         // No header, or no valid address in it: the connection's address.
-        self::assertSame(201, $post(8, null)['status']);
-        self::assertSame(201, $post(9, 'not-an-ip')['status']);
+        self::assertSame(201, $post(103, null)['status']);
+        self::assertSame(201, $post(104, 'not-an-ip')['status']);
 
-        self::assertSame(9, self::orderCount());
-        self::assertSame(self::START_STOCK - 9, self::stock());
+        self::assertSame(self::RATE_LIMIT + 4, self::orderCount());
+        self::assertSame(self::START_STOCK - self::RATE_LIMIT - 4, self::stock());
         self::assertEquals(
-            ['203.0.113.7' => 5, '203.0.113.8' => 1, '2001:db8::1' => 1, self::LOCALHOST => 2],
+            ['203.0.113.7' => self::RATE_LIMIT, '203.0.113.8' => 1, '2001:db8::1' => 1, self::LOCALHOST => 2],
             self::rateLimitRows(),
         );
+    }
+
+    public function testIpCheckIsLoggedOnlyWithIpDebugAndNeverSentToTheBrowser(): void
+    {
+        $headers = [
+            'X-Forwarded-For: 198.51.100.1, 203.0.113.9',
+            'True-Client-IP: 198.51.100.50',
+            'CF-Connecting-IP: 198.51.100.60',
+        ];
+        $expected = [
+            'xForwardedFor' => ['198.51.100.1', '203.0.113.9'],
+            'trueClientIp' => '198.51.100.50',
+            'cfConnectingIp' => '198.51.100.60',
+            'remoteAddr' => self::LOCALHOST,
+        ];
+
+        // IP_DEBUG=true and TRUST_PROXY=true: the last X-Forwarded-For entry.
+        $response = self::get('/api/health', self::DEMO_SERVER, $headers);
+        self::assertSame('{"ok":true}', $response['raw']);
+        self::assertSame($expected + ['trustProxy' => true, 'rateLimitIp' => '203.0.113.9'], self::lastIpCheck(self::DEMO_SERVER));
+
+        // IP_DEBUG=true and TRUST_PROXY=false: the connection's address.
+        $response = self::get('/api/health', self::NO_PROXY_SERVER, $headers);
+        self::assertSame('{"ok":true}', $response['raw']);
+        self::assertSame($expected + ['trustProxy' => false, 'rateLimitIp' => self::LOCALHOST], self::lastIpCheck(self::NO_PROXY_SERVER));
+
+        // An order: one more line in the log, and the reply has only the order id.
+        $linesBefore = substr_count(self::serverLog(self::NO_PROXY_SERVER), 'IP check: ');
+        $created = self::post(self::uuid(), self::orderBody(), self::NO_PROXY_SERVER, $headers);
+        self::assertSame(201, $created['status']);
+        self::assertSame(['orderId'], array_keys($created['body']));
+        self::assertSame($linesBefore + 1, substr_count(self::serverLog(self::NO_PROXY_SERVER), 'IP check: '));
+        self::assertSame($expected + ['trustProxy' => false, 'rateLimitIp' => self::LOCALHOST], self::lastIpCheck(self::NO_PROXY_SERVER));
+
+        // IP_DEBUG=false (every other server): nothing is logged.
+        self::assertSame(200, self::get('/api/health', 0, $headers)['status']);
+        self::assertSame(201, self::post(self::uuid(), self::orderBody(phone: self::phone(1)), 0, $headers)['status']);
+        self::assertStringNotContainsString('IP check', self::serverLog(0));
     }
 
     // ---------------------------------------------------------------
@@ -660,18 +708,23 @@ final class OrdersTest extends TestCase
     }
 
     /**
-     * Places $count orders one after another, each with its own phone.
+     * Places $count orders (at most 20) in parallel from 127.0.0.1, each with
+     * its own key and phone, and checks that every one was created.
      *
      * @return list<array{0: string, 1: string}> key and order id of each
      */
     private static function placeOrders(int $count): array
     {
-        $orders = [];
+        $requests = [];
         for ($i = 0; $i < $count; $i++) {
-            $key = self::uuid();
-            $created = self::post($key, self::orderBody(phone: self::phone($i)));
-            self::assertSame(201, $created['status']);
-            $orders[] = [$key, (string) $created['body']['orderId']];
+            $requests[] = ['key' => self::uuid(), 'body' => self::orderBody(phone: self::phone($i))];
+        }
+        $responses = self::parallelPost($requests);
+        self::assertSame(['201' => $count], self::outcomes($responses), 'Setup orders');
+
+        $orders = [];
+        foreach ($responses as $i => $response) {
+            $orders[] = [$requests[$i]['key'], (string) $response['body']['orderId']];
         }
 
         return $orders;
@@ -711,10 +764,13 @@ final class OrdersTest extends TestCase
     // Helpers: HTTP
     // ---------------------------------------------------------------
 
-    /** @return array{status: int, body: array<string, mixed>|null, raw: string} */
-    private static function get(string $path, int $server = 0): array
+    /**
+     * @param list<string> $headers extra request headers
+     * @return array{status: int, body: array<string, mixed>|null, raw: string}
+     */
+    private static function get(string $path, int $server = 0, array $headers = []): array
     {
-        $ch = self::handle('GET', $path, $server);
+        $ch = self::handle('GET', $path, $server, null, null, $headers);
         $raw = curl_exec($ch);
         if (!is_string($raw)) {
             throw new RuntimeException('GET ' . $path . ' failed: ' . curl_error($ch));
@@ -937,6 +993,7 @@ final class OrdersTest extends TestCase
             foreach (self::freePorts(self::SERVER_COUNT + 2) as $index => $port) {
                 $env['DEMO_MODE'] = $index === self::DEMO_SERVER ? 'true' : 'false';
                 $env['TRUST_PROXY'] = $index === self::NO_PROXY_SERVER ? 'false' : 'true';
+                $env['IP_DEBUG'] = $index >= self::SERVER_COUNT ? 'true' : 'false';
                 $log = tempnam(sys_get_temp_dir(), 'sneaks-test-server-');
                 if ($log === false) {
                     throw new RuntimeException('Could not create a log file for a test server.');
@@ -1001,6 +1058,20 @@ final class OrdersTest extends TestCase
             @unlink($server['log']);
         }
         self::$servers = [];
+    }
+
+    private static function serverLog(int $server): string
+    {
+        return (string) file_get_contents(self::$servers[$server]['log']);
+    }
+
+    /** @return array<string, mixed> the last IP_DEBUG line of this server's log */
+    private static function lastIpCheck(int $server): array
+    {
+        $count = preg_match_all('/IP check: (\{.*\})/', self::serverLog($server), $matches);
+        self::assertGreaterThan(0, $count, 'No IP check line in the server log.');
+
+        return json_decode(end($matches[1]), true, 8, JSON_THROW_ON_ERROR);
     }
 
     /** @return list<int> */

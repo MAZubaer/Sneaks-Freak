@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
-import { dbDetails, dbState, resetDatabase, setPrice } from './support/db.ts'
+import { expect, test, type Page } from '@playwright/test'
+import { dbDetails, dbState, resetDatabase, seedOrdersFromLocalhost, setPrice } from './support/db.ts'
 import {
   ATTEMPT_STORAGE_KEY,
   expectConfirmation,
@@ -10,12 +9,11 @@ import {
   orderButton,
   START_STOCK,
 } from './support/shop.ts'
-import { API_PORT } from './support/servers.ts'
 
 // The rate limit (429 RATE_LIMITED) and the price check (409 PRICE_CHANGED),
 // PLAN.md sections 5 to 8. Every test checks the test database.
 
-const RATE_LIMIT = 5
+const RATE_LIMIT = 20
 const LOCALHOST = '127.0.0.1'
 const RATE_LIMITED_TEXT = 'Too many orders have come from your network'
 
@@ -35,24 +33,24 @@ function watchOrderPosts(page: Page) {
   return posts
 }
 
-/** Orders placed straight to the API from this machine, so from the same IP address as the browser. */
-async function placeOrdersThroughApi(request: APIRequestContext, count: number) {
-  for (let i = 0; i < count; i++) {
-    const response = await request.post(`http://127.0.0.1:${API_PORT.plain}/api/orders`, {
-      headers: { 'Idempotency-Key': randomUUID() },
-      data: { productId: 1, quantity: 1, name: 'Earlier Customer', phone: `0181000000${i}`, total: 1850 },
-    })
-    expect(response.status()).toBe(201)
-  }
+/**
+ * The 20 earlier orders from this machine (the browser's IP address). Written
+ * straight to the test database: sending 20 orders one by one to the single
+ * test server takes longer than a test may run. The API tests cover how the
+ * limit counts real requests, in parallel.
+ */
+function ordersAlreadyPlaced() {
+  expect(seedOrdersFromLocalhost(RATE_LIMIT)).toMatchObject({ orders: RATE_LIMIT, stock: START_STOCK - RATE_LIMIT })
+  expect(dbDetails().rateLimitRows).toEqual({ [LOCALHOST]: RATE_LIMIT })
 }
 
 function savedAttempt(page: Page) {
   return page.evaluate((key) => localStorage.getItem(key), ATTEMPT_STORAGE_KEY)
 }
 
-test.describe('rate limit: 5 new orders per IP address per 10 minutes', () => {
-  test('429 shows a clear message, is not retried and creates no order', async ({ page, request }) => {
-    await placeOrdersThroughApi(request, RATE_LIMIT)
+test.describe('rate limit: 20 new orders per IP address per 10 minutes', () => {
+  test('429 shows a clear message, is not retried and creates no order', async ({ page }) => {
+    ordersAlreadyPlaced()
     const posts = watchOrderPosts(page)
     await openShop(page)
     await expect(page.getByText(`${START_STOCK - RATE_LIMIT} pairs left`)).toBeVisible()
@@ -74,11 +72,9 @@ test.describe('rate limit: 5 new orders per IP address per 10 minutes', () => {
     expect(dbDetails().rateLimitRows).toEqual({ [LOCALHOST]: RATE_LIMIT })
   })
 
-  test('429 while resending a saved attempt after a refresh: message, attempt cleared', async ({ page, request }) => {
-    // 5 orders already came from the same network. (Placed first: placing them
-    // while the request is held would take longer than the 10-second timeout,
-    // and the browser's retry would get through first.)
-    await placeOrdersThroughApi(request, RATE_LIMIT)
+  test('429 while resending a saved attempt after a refresh: message, attempt cleared', async ({ page }) => {
+    // 20 orders already came from the same network.
+    ordersAlreadyPlaced()
     const posts = watchOrderPosts(page)
     const firstRequest = await holdFirstOrderRequest(page)
     await openShop(page)

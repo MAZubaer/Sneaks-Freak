@@ -77,6 +77,33 @@ function client_ip(): string
     return normalise_ip((string) end($entries)) ?? $remote;
 }
 
+/**
+ * TEMPORARY, only with IP_DEBUG=true: writes one line to the server log (never
+ * to the browser) with the headers that may hold the customer's address and
+ * the address the rate limit chooses, to check TRUST_PROXY on Render.
+ */
+function log_ip_check(): void
+{
+    if (strtolower(Config::get('IP_DEBUG') ?? '') !== 'true') {
+        return;
+    }
+    $header = static function (string $name): ?string {
+        $value = $_SERVER[$name] ?? null;
+
+        return is_string($value) ? substr($value, 0, 500) : null;
+    };
+    $forwardedFor = $header('HTTP_X_FORWARDED_FOR');
+
+    error_log('IP check: ' . json_encode([
+        'xForwardedFor' => $forwardedFor === null ? [] : array_map('trim', explode(',', $forwardedFor)),
+        'trueClientIp' => $header('HTTP_TRUE_CLIENT_IP'),
+        'cfConnectingIp' => $header('HTTP_CF_CONNECTING_IP'),
+        'remoteAddr' => $header('REMOTE_ADDR'),
+        'trustProxy' => strtolower(Config::get('TRUST_PROXY') ?? '') === 'true',
+        'rateLimitIp' => client_ip(),
+    ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
+}
+
 /** One spelling per address (lower case, shortest IPv6 form), or null. */
 function normalise_ip(string $ip): ?string
 {
@@ -118,6 +145,10 @@ set_exception_handler(static function (Throwable $e): void {
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 $path = is_string($path) && $path !== '/' ? rtrim($path, '/') : '/';
+
+if (str_starts_with($path, '/api/')) {
+    log_ip_check();
+}
 
 // GET /api/health: never touches the database.
 if ($path === '/api/health') {

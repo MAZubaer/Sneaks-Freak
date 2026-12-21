@@ -57,3 +57,8 @@ export function setPrice(price: number): DbState {
 export function dbDetails(): DbDetails {
   return runJson<DbDetails>('details')
 }
+
+/** n orders of 1 pair from 127.0.0.1, written as the API would (orders, rate limit rows, stock). */
+export function seedOrdersFromLocalhost(count: number): DbState {
+  return run('seed-orders', String(count))
+}

@@ -13,7 +13,8 @@
     "test": "php backend/vendor/bin/phpunit -c backend/phpunit.xml",
     "test:e2e": "npm --prefix frontend run test:e2e",
     "test:all": "npm test && npm run test:e2e",
-    "db:setup": "php backend/scripts/db-setup.php"
+    "db:setup": "php backend/scripts/db-setup.php",
+    "live-check": "node scripts/live-check.mjs"
   },
   "devDependencies": {
     "concurrently": "^10.1.0"

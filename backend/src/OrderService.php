@@ -19,7 +19,7 @@ final class OrderService
     public const DEMO_PRODUCT_ID = 1;
 
     /** At most this many new orders per IP address... */
-    public const RATE_LIMIT_ORDERS = 5;
+    public const RATE_LIMIT_ORDERS = 20;
     /** ...in this window (a Postgres interval). */
     public const RATE_LIMIT_WINDOW = '10 minutes';
 
@@ -95,7 +95,7 @@ final class OrderService
                 return self::error(409, 'PRICE_CHANGED', 'The price has changed. Please check the new total.');
             }
 
-            // Step 7: at most 5 new orders per IP address in 10 minutes.
+            // Step 7: at most 20 new orders per IP address in 10 minutes.
             if (!$this->recordForRateLimit($clientIp)) {
                 $this->pdo->rollBack();
 

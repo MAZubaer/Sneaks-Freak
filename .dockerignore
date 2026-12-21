@@ -1,0 +1,49 @@
+# Only what the Dockerfile copies is needed. Everything here stays out of the
+# build context, so it can never end up in the image.
+
+# Secrets: every .env file, at any depth (values come from Render instead)
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Dependencies: installed inside the image
+**/node_modules
+backend/vendor
+
+# Tests and test output
+backend/tests
+backend/phpunit.xml
+frontend/e2e
+frontend/playwright.config.ts
+**/test-results
+**/playwright-report
+**/blob-report
+**/playwright/.cache
+**/.phpunit.cache
+**/.phpunit.result.cache
+**/coverage
+
+# Build output: rebuilt inside the image
+**/dist
+**/*.tsbuildinfo
+
+# Private notes, tools and repository files
+PLAN.md
+CLAUDE.md
+.claude
+.git
+.gitignore
+.vscode
+.idea
+**/.DS_Store
+**/Thumbs.db
+
+# Not used by the image
+Dockerfile
+.dockerignore
+db
+scripts
+backend/scripts
+package.json
+package-lock.json

@@ -10,6 +10,8 @@ declare(strict_types=1);
 //                                    at price 1850 with this stock (default 50)
 //        php db.php stock <n>        set the stock of product 1
 //        php db.php price <n>        set the price of product 1
+//        php db.php seed-orders <n>  add n orders of 1 pair from 127.0.0.1, as the API
+//                                    would: order rows, rate limit rows, stock - n
 //        php db.php state            {"orders": n, "stock": n, "orderIds": [...]}
 //        php db.php details          {"orders": [{"id", "quantity", "total"}], "price": n,
 //                                     "rateLimitRows": {"<ip>": n}}
@@ -48,6 +50,22 @@ try {
         case 'price':
             $db->prepare('UPDATE products SET price = :price WHERE id = 1')->execute(['price' => (int) ($argv[2] ?? 0)]);
             break;
+        case 'seed-orders':
+            $count = (int) ($argv[2] ?? 0);
+            $db->beginTransaction();
+            $insert = $db->prepare(
+                "INSERT INTO orders (idempotency_key, request_hash, product_id, quantity, customer_name, phone, total)
+                 SELECT gen_random_uuid(), 'seeded by a browser test', p.id, 1, 'Earlier Customer', :phone, p.price
+                 FROM products p WHERE p.id = 1"
+            );
+            for ($i = 0; $i < $count; $i++) {
+                $insert->execute(['phone' => sprintf('+880181%07d', $i)]);
+            }
+            $db->prepare("INSERT INTO order_rate_limits (ip) SELECT '127.0.0.1' FROM generate_series(1, :n)")
+                ->execute(['n' => $count]);
+            $db->prepare('UPDATE products SET stock = stock - :n WHERE id = 1')->execute(['n' => $count]);
+            $db->commit();
+            break;
         case 'state':
             break;
         case 'details':
@@ -67,7 +85,7 @@ try {
             ]), PHP_EOL;
             exit(0);
         default:
-            sneaks_tests_stop('Usage: php db.php schema | reset [stock] | stock <n> | price <n> | state | details');
+            sneaks_tests_stop('Usage: php db.php schema | reset [stock] | stock <n> | price <n> | seed-orders <n> | state | details');
     }
 
     $state = $db->query(
